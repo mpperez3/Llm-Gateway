@@ -489,7 +489,7 @@ def resolve_request_reasoning_budget(payload: dict[str, object], model, *, serve
     if not isinstance(payload, dict) or backend not in {"llama.cpp", "vllm", "ninfer"}:
         return None, "unsupported_backend"
     from .constants import DEFAULT_VLLM_GENERATION_LIMIT
-    if any(k in payload for k in {"thinking_budget_tokens","reasoning_budget_tokens","thinking_token_budget"}):
+    if any(k in payload for k in {"thinking_budget","thinking_budget_tokens","reasoning_budget_tokens","thinking_token_budget"}):
         return None, "explicit_client_control"
     if backend == "vllm":
         # vLLM takes the budget as a per-request API field

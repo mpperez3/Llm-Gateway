@@ -19420,11 +19420,11 @@ def start_ctx_metadata_server(args):
                     _rb_field = "thinking_token_budget"
                     _rb_defaults = resolve_vllm_defaults(args)
                 elif _rb_backend == "ninfer":
-                    # ninfer reads `thinking_budget_tokens` per request and also
-                    # honors `reasoning_control` (the bundled UI sets both). The
-                    # half_context policy lives in llama_server_defaults, which is
-                    # backend-agnostic here.
-                    _rb_field = "thinking_budget_tokens"
+                    # ninfer's per-request cap is `thinking_budget`; the
+                    # `thinking_budget_tokens` spelling is ignored by the engine
+                    # (measured: 100/500/1500 changed nothing). The half_context
+                    # policy lives in llama_server_defaults, backend-agnostic here.
+                    _rb_field = "thinking_budget"
                     _rb_defaults = resolve_llama_server_defaults(args)
                 if _rb_backend == "ninfer" and _rb_defaults is not None and _positive_int(upstream_payload.get("max_tokens")) is None:
                     # ninfer's default output limit without max_tokens is the
