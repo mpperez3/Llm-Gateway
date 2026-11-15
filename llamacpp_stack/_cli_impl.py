@@ -7864,6 +7864,32 @@ def recent_activity_blocking_model_switch(
     return best
 
 
+def looks_like_compaction_request(payload: dict) -> bool:
+    """True for the client's context-compaction summary call.
+
+    Hermes sends one user message whose body starts with its summarizer preamble;
+    the call deliberately carries no max_tokens ("thinking models burn it on
+    reasoning"), and the summary itself is budgeted at up to 10k tokens. Detect it
+    so the gateway can disable thinking and leave the whole output cap to the
+    summary instead of truncating it.
+    """
+    try:
+        messages = payload.get("messages")
+        if not isinstance(messages, list) or len(messages) != 1:
+            return False
+        first = messages[0]
+        if not isinstance(first, dict) or str(first.get("role") or "").lower() != "user":
+            return False
+        content = first.get("content")
+        if isinstance(content, list):
+            text = " ".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+        else:
+            text = str(content or "")
+        return text.lstrip().startswith("You are a summarization agent creating a context checkpoint")
+    except Exception:
+        return False
+
+
 def request_looks_like_model_probe(payload: dict) -> bool:
     """Heuristic for client model probes that should not autoload/evict a model."""
     if not isinstance(payload, dict):
@@ -19032,6 +19058,7 @@ def start_ctx_metadata_server(args):
         def _handle_openai_chat_completions(self):
             _phase: dict[str, float] = {"t0": time.perf_counter()}
             payload = self._read_json_body()
+            _is_compaction_request = looks_like_compaction_request(payload)
             _phase["body"] = time.perf_counter()
             request_id = f"chat_req_{uuid.uuid4().hex}"
             log_api_event("openai_chat_request", {"request_id": request_id, "payload": _summarize_api_payload_for_log(payload)})
@@ -19442,7 +19469,22 @@ def start_ctx_metadata_server(args):
                             "ninfer_default_output_limit_applied",
                             {"request_id": request_id, "model": model_name, "max_tokens": _pred},
                         )
-                if _rb_field is not None and _rb_defaults is not None:
+                if _is_compaction_request and _rb_backend == "ninfer":
+                    # Compaction: no thinking, all output room for the summary.
+                    _kwargs = upstream_payload.get("chat_template_kwargs")
+                    _kwargs = dict(_kwargs) if isinstance(_kwargs, dict) else {}
+                    _kwargs["enable_thinking"] = False
+                    upstream_payload["chat_template_kwargs"] = _kwargs
+                    log_api_event(
+                        "compaction_request_detected",
+                        {
+                            "request_id": request_id,
+                            "model": model_name,
+                            "upstream_model": upstream_model_name,
+                            "max_tokens": upstream_payload.get("max_tokens"),
+                        },
+                    )
+                if _rb_field is not None and _rb_defaults is not None and not _is_compaction_request:
                     reasoning_budget, reasoning_budget_reason = resolve_request_reasoning_budget(
                         payload,
                         model_entry,
