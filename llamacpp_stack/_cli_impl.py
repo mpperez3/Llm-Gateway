@@ -7864,32 +7864,6 @@ def recent_activity_blocking_model_switch(
     return best
 
 
-def looks_like_compaction_request(payload: dict) -> bool:
-    """True for the client's context-compaction summary call.
-
-    Hermes sends one user message whose body starts with its summarizer preamble;
-    the call deliberately carries no max_tokens ("thinking models burn it on
-    reasoning"), and the summary itself is budgeted at up to 10k tokens. Detect it
-    so the gateway can disable thinking and leave the whole output cap to the
-    summary instead of truncating it.
-    """
-    try:
-        messages = payload.get("messages")
-        if not isinstance(messages, list) or len(messages) != 1:
-            return False
-        first = messages[0]
-        if not isinstance(first, dict) or str(first.get("role") or "").lower() != "user":
-            return False
-        content = first.get("content")
-        if isinstance(content, list):
-            text = " ".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
-        else:
-            text = str(content or "")
-        return text.lstrip().startswith("You are a summarization agent creating a context checkpoint")
-    except Exception:
-        return False
-
-
 def request_looks_like_model_probe(payload: dict) -> bool:
     """Heuristic for client model probes that should not autoload/evict a model."""
     if not isinstance(payload, dict):
@@ -19058,7 +19032,6 @@ def start_ctx_metadata_server(args):
         def _handle_openai_chat_completions(self):
             _phase: dict[str, float] = {"t0": time.perf_counter()}
             payload = self._read_json_body()
-            _is_compaction_request = looks_like_compaction_request(payload)
             _phase["body"] = time.perf_counter()
             request_id = f"chat_req_{uuid.uuid4().hex}"
             log_api_event("openai_chat_request", {"request_id": request_id, "payload": _summarize_api_payload_for_log(payload)})
@@ -19459,32 +19432,43 @@ def start_ctx_metadata_server(args):
                     # tokens observed) and lets thinking hit the cap with no
                     # visible answer. Give it the same generation cap the other
                     # backends use (predict).
+                    # The client omitted max_tokens: give the engine the room
+                    # left in its own context (max_context - prompt estimate)
+                    # instead of the arbitrary 16k predict cap. The engine clamps
+                    # to the real remaining context, so a long summary fits.
                     try:
-                        _pred = _positive_int((_effective_llama_server_options(model_entry, _rb_defaults) or {}).get("predict"))
+                        _ctx = int(displayed_configured_ctx(model_entry) or 0)
                     except Exception:
-                        _pred = None
+                        _ctx = 0
+                    _chars = 0
+                    try:
+                        for _m in (payload.get("messages") or []):
+                            if not isinstance(_m, dict):
+                                continue
+                            _c = _m.get("content")
+                            if isinstance(_c, str):
+                                _chars += len(_c)
+                            elif isinstance(_c, list):
+                                _chars += sum(len(str(_part.get("text") or "")) for _part in _c if isinstance(_part, dict))
+                            else:
+                                _chars += len(str(_c or ""))
+                        _tools = payload.get("tools")
+                        if isinstance(_tools, list) and _tools:
+                            _chars += len(json.dumps(_tools, ensure_ascii=False))
+                    except Exception:
+                        _chars = 0
+                    _est_prompt_tokens = _chars // 3  # conservative (fewer chars/token)
+                    if _ctx > 0:
+                        _pred = max(1024, _ctx - _est_prompt_tokens - 512)
+                    else:
+                        _pred = _positive_int((_effective_llama_server_options(model_entry, _rb_defaults) or {}).get("predict"))
                     if _pred:
                         upstream_payload["max_tokens"] = _pred
                         log_api_event(
                             "ninfer_default_output_limit_applied",
                             {"request_id": request_id, "model": model_name, "max_tokens": _pred},
                         )
-                if _is_compaction_request and _rb_backend == "ninfer":
-                    # Compaction: no thinking, all output room for the summary.
-                    _kwargs = upstream_payload.get("chat_template_kwargs")
-                    _kwargs = dict(_kwargs) if isinstance(_kwargs, dict) else {}
-                    _kwargs["enable_thinking"] = False
-                    upstream_payload["chat_template_kwargs"] = _kwargs
-                    log_api_event(
-                        "compaction_request_detected",
-                        {
-                            "request_id": request_id,
-                            "model": model_name,
-                            "upstream_model": upstream_model_name,
-                            "max_tokens": upstream_payload.get("max_tokens"),
-                        },
-                    )
-                if _rb_field is not None and _rb_defaults is not None and not _is_compaction_request:
+                if _rb_field is not None and _rb_defaults is not None:
                     reasoning_budget, reasoning_budget_reason = resolve_request_reasoning_budget(
                         payload,
                         model_entry,
