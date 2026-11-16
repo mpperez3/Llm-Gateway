@@ -7400,7 +7400,7 @@ def select_replica_for_request(
         with REPLICA_ROUTER_STATE.lock:
             _recent = _STATIC_ROUTE_RECENT
             for _mid in members:
-                _recent[_mid] = [t for t in _recent.get(_mid, []) if now_sel - t <= 15.0]
+                _recent[_mid] = [t for t in _recent.get(_mid, []) if now_sel - t <= 600.0]
         # Affinity is per conversation, fallback keys included: splitting one
         # across replicas throws away its KV cache (an 85k-token agent prompt
         # re-prefilled for ~54 s) and the client times out. New conversations
@@ -7414,7 +7414,7 @@ def select_replica_for_request(
             _others = [m for m in members if m != owner_now]
             # Long turns: a request can hold a lane for minutes, so the owner is
             # "busy" for anything selected within this window, not just 3 s.
-            _burst_window = 180.0
+            _burst_window = 600.0
             _owner_busy = any(now_sel - t <= _burst_window for t in _recent.get(owner_now, []))
             _spill = None
             if _owner_busy:
@@ -7470,7 +7470,7 @@ def select_replica_for_request(
         with REPLICA_ROUTER_STATE.lock:
             _recent = _STATIC_ROUTE_RECENT
             for _mid in members:
-                _recent[_mid] = [t for t in _recent.get(_mid, []) if now_sel - t <= 15.0]
+                _recent[_mid] = [t for t in _recent.get(_mid, []) if now_sel - t <= 600.0]
             loads = [len(_recent.get(_mid, [])) for _mid in members]
             start = int(_STATIC_ROUTE_RR.get(base_model.model_id, 0))
             idx = min(
