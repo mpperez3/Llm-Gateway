@@ -7415,7 +7415,16 @@ def select_replica_for_request(
             # Long turns: a request can hold a lane for minutes, so the owner is
             # "busy" for anything selected within this window, not just 3 s.
             _burst_window = 600.0
-            _owner_busy = any(now_sel - t <= _burst_window for t in _recent.get(owner_now, []))
+            try:
+                _owner_cap = max(1, _target_capacity(owner_now))
+            except Exception:
+                _owner_cap = 1
+            _owner_active = sum(1 for t in _recent.get(owner_now, []) if now_sel - t <= _burst_window)
+            # Spill only when the owner has no free lane. Spilling on the first
+            # overlap sends a request to the other engine, which has no KV for
+            # this conversation: cache 0 and a full re-prefill (measured: 71
+            # spills per 200 requests, cache 0 alternating with 99%).
+            _owner_busy = _owner_active >= _owner_cap
             _spill = None
             if _owner_busy:
                 for _m in _others:
