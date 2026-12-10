@@ -78,7 +78,7 @@ def main(argv: list[str]) -> int:
         print(__doc__)
         return 2
     artifact = Path(argv[0]).expanduser()
-    ctx, kv_tokens, kv = 65536, 16384, "int8"
+    ctx, kv_tokens, kv = 263168, 16384, "k8v4"
     if "--ctx" in argv:
         ctx = int(argv[argv.index("--ctx") + 1])
     if "--kv-tokens" in argv:
