@@ -1,0 +1,72 @@
+---
+title: Federación entre gateways (derivación por carga)
+status: diseño, no implementado
+date: 2026-12-10
+scope: repo
+---
+
+# Derivar tráfico a otros gateways bajo carga
+
+Idea: si el gateway local está saturado, mandar peticiones a un peer con capacidad libre (el
+rig); si no hay peer, comportarse como ahora. **El problema real no es el enrutado, es la caché
+KV**: una petición derivada llega a un nodo con la caché fría y paga el prompt entero otra vez.
+
+## Regla de decisión
+
+Derivar sólo si se cumple:
+
+```
+wait_local + service_local  >  spill_cost + service_peer
+```
+
+con `spill_cost ≈ prompt_tokens / peer_prefill_rate` (prefill en frío del peer).
+
+Esto resuelve la mayor parte del conflicto sola: a 4-5k t/s de prefill en el rig, un prompt de
+200k cuesta ~50 s de prefill, así que **nunca** se deriva; uno de 8k cuesta ~2 s y sí puede
+compensar. La derivación queda limitada de facto a peticiones cortas, que son justo las que no
+tienen caché que perder.
+
+## Cómo se concilia con el calentamiento de KV
+
+1. **Afinidad de prefijo.** Hash del prefijo (system prompt + primeros N tokens) → nodo que lo
+   tiene caliente. Si el prefijo coincide con local, **no se deriva nunca**: es un hit, y
+   moverlo lo destruye.
+2. **Derivar sólo lo frío y corto.** Sin prefijo conocido y por debajo de un umbral (empezar en
+   16k tokens). Ahí el re-prefill son segundos, no minutos.
+3. **No se replica el KV, se replica el peso.** El KV depende del contenido; lo único
+   precalentable de verdad es la carga del modelo. Con `ttl` alto y el modelo residente, el
+   peer no paga arranque (50 s en el rig).
+4. **Sesión pegada al nodo.** Un agente con conversación larga se fija a su nodo mientras viva
+   la sesión: ahí es donde el KV reuse paga de verdad. La afinidad manda sobre la carga; mover
+   una sesión viva es siempre peor que esperar.
+5. **Equivalencia declarada.** Sólo se deriva dentro de un grupo explícito (`qwen4-tier`), y con
+   una salvedad que hay que escribir: el rig sirve NInfer IQ4_XS y `sing-mgpu04` Basalt GSQ.
+   Misma familia, **cuantización y motor distintos → salidas no idénticas**. Por eso el grupo es
+   opt-in por modelo, con orden de preferencia, no un pool plano.
+
+## Señales
+
+| Ámbito | Señal | De dónde |
+|---|---|---|
+| Local | cola, latencia EMA de decode, slots ocupados | contadores del gateway (`api-requests.log`, estado de réplicas) |
+| Peer | modelo cargado, latencia EMA, slots libres | `/health` + `/v1/models` + un `/api/capacity` nuevo (barato) |
+
+Un ping de 1 token para medir al peer es caro y contamina su caché: si no hay `/api/capacity`,
+mejor no derivar (modo conservador).
+
+## Modos
+
+- `off` (por defecto): nada cambia.
+- `observe`: registra `spill_would_route` con el coste estimado y el nodo elegido, sin derivar.
+- `on`: deriva según la regla anterior.
+
+**Empezar en `observe`.** Como en el resto del proyecto, no se afirma que la derivación mejora
+nada hasta medirlo: en `observe` se cuenta cuántas peticiones habrían cruzado el umbral y con qué
+coste estimado.
+
+## Anti-patrones
+
+- Round-robin entre nodos: rompe la caché y multiplica el prefill.
+- Derivar un stream ya iniciado: el cliente no puede reanudar y paga doble.
+- Derivar entre motores/cuantizaciones sin declararlo: cambia la respuesta sin avisar.
+- Medir la carga por CPU del host en vez de por cola del motor: la primera no predice la segunda.
