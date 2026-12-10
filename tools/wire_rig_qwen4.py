@@ -59,13 +59,14 @@ def entry(artifact: Path, ctx: int, kv_tokens: int, kv: str) -> dict:
                 "model_id": "qwen4",
                 "max_context": ctx,
                 "kv_dtype": kv,
-                "kv_device_tokens": kv_tokens,
                 "max_concurrency": 1,
                 "max_pending_requests": 2,
                 "pending_timeout_ms": 600000,
                 "prefill_chunk": 2048,
                 "device_state_slots": 1,
                 "gdn_state_fp16": True,
+                "ngram_table": str(Path(artifact).with_name(artifact.name.replace("UD-IQ4_XS-ninfer-v3.ninfer", "ngram-table-IQ4_NL-ninfer-v3.ninfer"))),
+                "ngram_residency": "ram",
             },
             "replicas": 0,
         },
@@ -77,7 +78,7 @@ def main(argv: list[str]) -> int:
         print(__doc__)
         return 2
     artifact = Path(argv[0]).expanduser()
-    ctx, kv_tokens, kv = 131072, 65536, "int8"
+    ctx, kv_tokens, kv = 65536, 16384, "int8"
     if "--ctx" in argv:
         ctx = int(argv[argv.index("--ctx") + 1])
     if "--kv-tokens" in argv:

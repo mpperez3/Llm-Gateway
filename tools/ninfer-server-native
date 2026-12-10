@@ -19,9 +19,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ -n "$PORT" && -n "$ART" ]] || { echo "ninfer-server: --port and --artifact are required" >&2; exit 2; }
-# llama-swap pins routes with a single-device CUDA_VISIBLE_DEVICES; honor it over --gpu.
-if [[ -n "${CUDA_VISIBLE_DEVICES:-}" && "${CUDA_VISIBLE_DEVICES}" != *,* ]]; then
-  GPU="${CUDA_VISIBLE_DEVICES}"
+# llama-swap pins routes with a single-device CUDA_VISIBLE_DEVICES. Con una sola tarjeta
+# visible, el indice valido DENTRO del proceso es 0: pasar --device 3 hace que el motor
+# busque una cuarta tarjeta que no ve y muera ("upstream command exited prematurely").
+if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
+  GPU="0"
 elif [[ -z "${CUDA_VISIBLE_DEVICES:-}" ]]; then
   # /etc/environment deja CUDA_VISIBLE_DEVICES vacía, y una variable vacía (no ausente)
   # oculta todas las tarjetas: CUDA responde cudaErrorNoDevice. Se elimina para que el
@@ -34,7 +36,14 @@ export CUDA_HOME
 export PATH="$CUDA_HOME/bin:$PATH"
 export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-BIN="${NINFER_BIN:-$HOME/ninfer-build/repo/build/apps/ninfer-serve}"
+# El build de ~/ninfer-build (fork ternary-bonsai) es anterior a los packs v3; el de
+# ~/ninfer-all es el que entiende la geometria v3. Se prefiere ese y se cae al viejo.
+BIN="${NINFER_BIN:-}"
+if [[ -z "$BIN" ]]; then
+  for cand in "$HOME/ninfer-all/build/apps/ninfer-serve" "$HOME/ninfer-build/repo/build/apps/ninfer-serve"; do
+    [[ -x "$cand" ]] && { BIN="$cand"; break; }
+  done
+fi
 [[ -x "$BIN" ]] || { echo "ninfer-server: no ninfer-serve at $BIN" >&2; exit 3; }
 
 ARGS=("$ART" --port "$PORT" --device "$GPU")
