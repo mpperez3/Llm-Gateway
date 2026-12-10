@@ -16,7 +16,10 @@ HOST = os.environ.get("BENCH_HOST", "http://127.0.0.1:11435")
 
 
 def _key() -> str:
-    conf = json.load(open(os.path.expanduser("~/.config/llm-server/conf.json")))
+    try:
+        conf = json.load(open(os.path.expanduser("~/.config/llm-server/conf.json")))
+    except Exception:
+        return ""
     return (conf.get("api_auth") or {}).get("api_key") or ""
 
 
@@ -27,10 +30,14 @@ def call(prompt: str, mt: int, label: str) -> dict | None:
         "max_tokens": mt,
         "stream": False,
     }
+    headers = {"Content-Type": "application/json"}
+    key = _key()
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
     req = urllib.request.Request(
         f"{HOST}/v1/chat/completions",
         data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {_key()}"},
+        headers=headers,
     )
     t0 = time.time()
     try:

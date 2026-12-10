@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# llama-swap wrapper for the NATIVE NInfer build on sing-gpus-1 (RTX 3090, sm_86).
+#   ninfer-server --port 18090 --gpu 0 --artifact /path/model.ninfer [extra flags]
+#
+# No container here: the rig builds ninfer-serve natively against CUDA 13.1 in /workvols.
+# The wrapper owns the flags llama-swap uses for placement (--port/--gpu/--artifact/--model-id)
+# and forwards everything else verbatim, so a catalog entry can be written exactly like the
+# containerised hosts instead of special-casing this machine.
+set -euo pipefail
+
+PORT=""; GPU="0"; ART=""; MODEL_ID_ARG=""; EXTRA=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --port) PORT="$2"; shift 2;;
+    --gpu) GPU="$2"; shift 2;;
+    --artifact) ART="$2"; shift 2;;
+    --model-id|--alias) MODEL_ID_ARG="$2"; shift 2;;
+    *) EXTRA+=("$1"); shift;;
+  esac
+done
+[[ -n "$PORT" && -n "$ART" ]] || { echo "ninfer-server: --port and --artifact are required" >&2; exit 2; }
+# llama-swap pins routes with a single-device CUDA_VISIBLE_DEVICES; honor it over --gpu.
+if [[ -n "${CUDA_VISIBLE_DEVICES:-}" && "${CUDA_VISIBLE_DEVICES}" != *,* ]]; then
+  GPU="${CUDA_VISIBLE_DEVICES}"
+elif [[ -z "${CUDA_VISIBLE_DEVICES:-}" ]]; then
+  # /etc/environment deja CUDA_VISIBLE_DEVICES vacía, y una variable vacía (no ausente)
+  # oculta todas las tarjetas: CUDA responde cudaErrorNoDevice. Se elimina para que el
+  # motor vea los dispositivos que --device selecciona.
+  unset CUDA_VISIBLE_DEVICES
+fi
+
+CUDA_HOME="${CUDA_HOME:-/workvols/data2/mpperez3/cuda-13.1}"
+export CUDA_HOME
+export PATH="$CUDA_HOME/bin:$PATH"
+export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+BIN="${NINFER_BIN:-$HOME/ninfer-build/repo/build/apps/ninfer-serve}"
+[[ -x "$BIN" ]] || { echo "ninfer-server: no ninfer-serve at $BIN" >&2; exit 3; }
+
+ARGS=("$ART" --port "$PORT" --device "$GPU")
+[[ -n "$MODEL_ID_ARG" ]] && ARGS+=(--model-id "$MODEL_ID_ARG")
+exec "$BIN" "${ARGS[@]}" "${EXTRA[@]+"${EXTRA[@]}"}"

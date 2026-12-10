@@ -120,6 +120,10 @@ def _write_config_atomic(path: Path | str, data: dict, *, allow_shrink: bool = F
     # Keep the opt-in multi-instance group membership in sync on every write,
     # whatever the writer (full render, single-route ensure, single-route drop).
     refresh_multi_instance_groups(data)
+    # v280 rechaza `groups` + `matrix` a la vez; el matrix ya describe el emparejamiento,
+    # así que aquí se garantiza el invariante aunque el llamador añada el matrix después.
+    if data.get("matrix"):
+        data.pop("groups", None)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     tmp = Path(tmp_name)
     try:
@@ -438,6 +442,12 @@ def refresh_multi_instance_groups(data: dict) -> None:
         return
     models = data.get("models")
     if not isinstance(models, dict) or not multi_instance_groups_enabled():
+        data.pop("groups", None)
+        return
+    # llama-swap v280 rechaza un config que mezcle `groups` y `matrix`
+    # ("config cannot use both 'groups' and 'matrix'"): son dos formas de decir lo mismo y
+    # el `matrix` ya describe los mismos emparejamientos, así que manda el matrix.
+    if data.get("matrix"):
         data.pop("groups", None)
         return
     pools: dict[str, list[str]] = {}

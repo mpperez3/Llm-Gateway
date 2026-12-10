@@ -4139,6 +4139,8 @@ def render_llamaswap_config(
     matrix_config = _calculate_llama_swap_matrix(models_info_for_matrix)
     if matrix_config:
         data["matrix"] = matrix_config
+        # v280: matrix y groups a la vez es error de carga; manda el matrix.
+        data.pop("groups", None)
 
     tmp = path.with_suffix(".tmp")
 
@@ -4178,6 +4180,8 @@ def _recalculate_llamaswap_matrix_from_config(data: dict, catalog: list[ManagedM
     matrix = _calculate_llama_swap_matrix(infos)
     if matrix:
         data["matrix"] = matrix
+        # v280: matrix y groups a la vez es error de carga; manda el matrix.
+        data.pop("groups", None)
     else:
         data.pop("matrix", None)
 
