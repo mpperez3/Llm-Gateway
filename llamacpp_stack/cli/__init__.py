@@ -120,6 +120,7 @@ _VISION_EXPORTS = (
 _SERVER_EXPORTS = (
     "get_server_supported_flags",
     "server_supports_flag",
+    "_server_supports_or_unknown",
     "normalize_server_overrides",
     "normalize_tensor_split",
     "_append_llama_server_flag",

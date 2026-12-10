@@ -1,0 +1,40 @@
+diff --git a/agent/skill_utils.py b/agent/skill_utils.py
+index 9d30becbc37..771bc88d07f 100644
+--- a/agent/skill_utils.py
++++ b/agent/skill_utils.py
+@@ -368,11 +368,33 @@ def get_external_skills_dirs() -> list[Path]:
+ 
+ 
+ def get_skill_create_dir() -> Optional[Path]:
+-    """Configured ``skills.create_dir`` (need not exist yet), or None when unset;
+-    relative to HERMES_HOME; a value equal to the local skills dir counts as unset."""
++    """Where ``skill_manage(create)`` puts a new skill.
++
++    Resolution order:
++      1. ``skills.create_dir`` — an explicit fleet/shared dir, wins over everything.
++      2. ``skills.create_in_project: true`` — the session's trusted project root,
++         as ``<root>/.hermes/skills`` (the same dir the project tier loads from, so the
++         new skill is visible to the next session without a copy step). Untrusted or
++         rootless sessions fall through, never writing into a checkout we do not trust.
++      3. ``None`` — the profile skills dir (``~/.hermes/skills``).
++
++    Repo-carried skills stay safe when this is on: the target is only ever a root that
++    already appears in ``skills.trusted_project_dirs``, which is the same gate the loader
++    uses, and the curator still never touches project dirs.
++    """
+     raw = _skills_cfg_get("create_dir")
+     entry = str(raw).strip() if raw and isinstance(raw, (str, os.PathLike)) else ""
+     if not entry:
++        flag = _skills_cfg_get("create_in_project")
++        enabled = flag is True or (isinstance(flag, str) and flag.strip().lower() in {"1", "true", "yes", "on"})
++        if enabled:
++            try:
++                root = _current_project_root(trusted=True)
++            except Exception:
++                root = None
++                logger.debug("create_in_project: project root lookup failed", exc_info=True)
++            if root is not None:
++                return root / ".hermes" / "skills"
+         return None
+     p = _home_relative(_expand_path(entry))
+     try:

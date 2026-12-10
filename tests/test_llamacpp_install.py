@@ -8076,6 +8076,12 @@ models:
         with mock.patch(
             "llamacpp_stack.cli.get_model_context_size",
             side_effect=AssertionError("/v1/models must not read GGUF metadata"),
+        ), mock.patch(
+            # La relación entre max_output_tokens y api_context_length solo se puede
+            # comprobar con el factor fijado: si se lee del conf.json del operador (que
+            # puede ser 1.0), la prueba cambia de significado con la configuración.
+            "llamacpp_stack._cli_impl.resolve_api_ctx_factor",
+            return_value=0.5,
         ):
             payload = build_openai_model_list_payload(model)
 
@@ -8146,7 +8152,12 @@ models:
             local_path="/tmp/model.gguf",
             ctx_size=32768,
         )
-        with mock.patch("llamacpp_stack.cli.get_model_context_size", return_value=65536):
+        with mock.patch("llamacpp_stack.cli.get_model_context_size", return_value=65536), mock.patch(
+            # El factor se fija para que la prueba no dependa del conf.json del operador
+            # (con api_ctx_factor=1.0 no habría reducción y 16384 dejaría de ser cierto).
+            "llamacpp_stack._cli_impl.resolve_api_ctx_factor",
+            return_value=0.5,
+        ):
             payload = build_openai_model_payload(model)
 
         metadata = payload["metadata"]

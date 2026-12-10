@@ -246,6 +246,22 @@ def estimate_model_runtime_mib(model: ManagedModel) -> float | None:
     if size_mib is None:
         return None
     overrides = model.server_overrides or {}
+    # An artifact can store more than it keeps resident (a `.basalt` file carries the
+    # dense block, the expert pool and the original GGUF: 32.5 GiB on disk for 21.2 GiB
+    # of VRAM), so the disk figure overstates such a model by ~1.8x and no replica is
+    # ever admitted. `replicas.vram_mib` is the measured whole-process footprint for that
+    # model; it is config, not a name pinned in code, and it is popped before rendering
+    # flags so the engine never sees it.
+    replicas_cfg = overrides.get("replicas")
+    if isinstance(replicas_cfg, dict):
+        declared = replicas_cfg.get("vram_mib")
+        if declared is not None:
+            try:
+                declared_mib = float(cast("float", declared))
+            except (TypeError, ValueError):
+                declared_mib = 0.0
+            if declared_mib > 0:
+                return declared_mib
     # server_overrides is dict[str, object]; the int() is kept so a string-valued
     # override such as "32768" still converts, and cast so the arithmetic below is typed.
     ctx = int(cast("int", overrides.get("ctx_size", model.ctx_size)) or model.ctx_size or 8192)

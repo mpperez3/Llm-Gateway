@@ -1619,6 +1619,41 @@ def _idle_gpu_warmer_enabled(args=None) -> bool:
         return False
 
 
+def _resolve_multi_instance_groups_config(args=None) -> dict[str, object]:
+    """``experimental.multi_instance_groups``: keep several routes of one model loaded.
+
+    Without this, llama-swap stops the route that is serving as soon as a sibling
+    route (``__gpuN`` or ``__replica_N``) is requested, so a warmed spare always
+    evicted the live one - the reload churn that made every switch cost a full
+    weight load.  Turning it on renders a llama-swap ``group`` with
+    ``swap: false`` around the routes of each model, which lets them coexist.
+
+    Opt-in and off by default: with ``swap: false`` llama-swap no longer evicts
+    between the members of the group, so VRAM stays committed until each member's
+    idle ttl expires.  Read per call so flipping the switch applies on the next
+    render / routing decision without a restart.
+    """
+    cfg: dict[str, object] = {"enabled": False}
+    try:
+        payload = _load_server_config_payload(args)
+        exp = payload.get("experimental") if isinstance(payload.get("experimental"), dict) else {}
+        raw = exp.get("multi_instance_groups") if isinstance(exp, dict) else None
+        if isinstance(raw, dict):
+            cfg["enabled"] = _as_bool(raw.get("enabled"), False)
+        elif raw is not None:
+            cfg["enabled"] = _as_bool(raw, False)
+    except Exception:
+        pass
+    return cfg
+
+
+def _multi_instance_groups_enabled(args=None) -> bool:
+    try:
+        return bool(_resolve_multi_instance_groups_config(args).get("enabled"))
+    except Exception:
+        return False
+
+
 def idle_warmer_poll_seconds(args=None) -> float:
     return float(_resolve_idle_gpu_warmer_config(args).get("poll_s", 30.0))
 
@@ -2669,6 +2704,8 @@ def _normalize_model_backend(value: object, filename: object = "", local_path: o
     if normalized in {"llama.cpp", "llama-cpp", "llamacpp"}:
         return "llama.cpp"
     local = Path(str(local_path or ""))
+    if str(filename or "").lower().endswith(".ninfer") or str(local_path or "").lower().endswith(".ninfer"):
+        return "ninfer"
     if local.is_dir() and not str(filename or "").lower().endswith(".gguf"):
         return "vllm"
     return "llama.cpp"
@@ -3654,6 +3691,49 @@ def replica_base_model_id(model_id: str) -> str:
     return re.sub(r"__replica_\d+$", "", str(model_id or ""))
 
 
+def _route_pool_stem(route_id: str) -> str:
+    """Base model id for any published route.
+
+    Strips both derived-route suffixes (``__replica_N`` and ``__gpuN``). Delegates
+    to ``cli.replica.pool_stem`` so the router and the config writer can never
+    disagree about group membership.
+    """
+    try:
+        from llamacpp_stack.cli.replica import pool_stem as _pool_stem
+
+        return _pool_stem(route_id)
+    except Exception:
+        stem = replica_base_model_id(route_id)
+        gpu_base, gpu_index = split_gpu_route_variant(stem)
+        if gpu_base is not None and gpu_index >= 0:
+            return gpu_base
+        return stem
+
+
+def _route_cuda_gpu_sets(config_path) -> dict[str, set[int]]:
+    """Card set each rendered route is pinned to, parsed from ``config.yaml``.
+
+    Used to pick a KV warm-up target: a spare has to live on cards the owner does
+    not already fill, or the warm request competes for VRAM instead of helping.
+    """
+    try:
+        import yaml as _yaml
+
+        data = _yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
+    except Exception:
+        return {}
+    models = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(models, dict):
+        return {}
+    out: dict[str, set[int]] = {}
+    for model_id, entry in models.items():
+        cmd = str(entry.get("cmd") or "") if isinstance(entry, dict) else ""
+        match = re.search(r"CUDA_VISIBLE_DEVICES=([0-9,]+)", cmd)
+        if match:
+            out[str(model_id)] = {int(part) for part in match.group(1).split(",") if part.strip().isdigit()}
+    return out
+
+
 def _infer_base_gpu_count(model: ManagedModel) -> int:
     try:
         raw = (model.server_overrides or {}).get("gpu_count")
@@ -4045,6 +4125,11 @@ def render_llamaswap_config(
         if m.description:
             data["models"][m.model_id]["description"] = m.description
     
+    # Opt-in multi-instance groups (``experimental.multi_instance_groups``) are
+    # applied by ``_write_config_atomic`` so every writer stays consistent; see
+    # ``cli.replica.refresh_multi_instance_groups``. Note this function body is
+    # rebound to ``cli.replica.render_llamaswap_config`` at import time.
+
     # Generate the concurrency matrix
     matrix_config = _calculate_llama_swap_matrix(models_info_for_matrix)
     if matrix_config:
@@ -5957,6 +6042,13 @@ class ReplicaRouterState:
         # "which replica should serve it", and moving a replica binding is a
         # deliberate, budgeted operation.
         self.vision_affinity: dict[str, tuple[str, float]] = {}
+        # Cache-warming state: maps affinity_key -> {replica_id: last_warmed_monotonic}.
+        # A replica that has been warmed with a conversation's prompt holds a
+        # partial KV cache and is preferred as a spill target over a cold one.
+        self.warmed_replicas: dict[str, dict[str, float]] = {}
+        # Last payload seen per affinity key, so a background warmer can replay
+        # the conversation to an idle replica without re-reading client state.
+        self.last_payload: dict[str, dict] = {}
 
     def affinity_config(self) -> _AffinityConfig:
         return _resolve_affinity_policy_config()
@@ -6103,6 +6195,111 @@ class ReplicaRouterState:
             self.affinity.pop(affinity_key, None)
             self.affinity_budget.pop(affinity_key, None)
             self.affinity_owner_pid.pop(affinity_key, None)
+
+    def record_payload(self, affinity_key: str, payload: dict) -> None:
+        """Store the latest request payload for *affinity_key* (for cache warming)."""
+        if not affinity_key or not isinstance(payload, dict):
+            return
+        with self.lock:
+            self.last_payload[affinity_key] = dict(payload)
+
+    def is_warmed(self, affinity_key: str, replica_id: str, *, ttl_s: float = 600.0) -> bool:
+        """True if *replica_id* was warmed for *affinity_key* within *ttl_s*."""
+        now = time.monotonic()
+        with self.lock:
+            entry = self.warmed_replicas.get(affinity_key)
+            if not entry:
+                return False
+            ts = entry.get(replica_id)
+            return ts is not None and (now - ts) <= ttl_s
+
+    def mark_warmed(self, affinity_key: str, replica_id: str) -> None:
+        now = time.monotonic()
+        with self.lock:
+            self.warmed_replicas.setdefault(affinity_key, {})[replica_id] = now
+
+    def warm_replica_async(
+        self,
+        affinity_key: str,
+        replica_id: str,
+        payload: dict,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        model_id: str = "",
+        idle_threshold_s: float = 60.0,
+        rewrite_model: bool = False,
+    ) -> None:
+        """Fire-and-forget: send *payload* to *replica_id* to warm its KV cache.
+
+        Only warms if the replica has been idle for at least *idle_threshold_s*.
+        The response is discarded; only the side effect (KV cache population)
+        matters.  Never raises.
+
+        ``rewrite_model`` posts the payload with the target route as ``model``,
+        which is what a warm-up through llama-swap needs: the swap loads the
+        route on demand and keeps the rest of its group loaded.
+        """
+        if not affinity_key or not replica_id or not port or not isinstance(payload, dict):
+            return
+        # Check idle time
+        with self.lock:
+            rec = self.records.get(replica_id)
+            last_used = rec.last_used if rec is not None else self.base_last_used.get(replica_id, 0.0)
+            now = time.monotonic()
+            if last_used and (now - last_used) < idle_threshold_s:
+                return
+            if self.is_warmed(affinity_key, replica_id, ttl_s=60.0):
+                return
+        # Warm any idle replica, including cold ones.  A cold replica will
+        # trigger a model load (handled by llama-swap) which is acceptable:
+        # having the model loaded and a partial KV cache is much better than
+        # a completely cold replica when a spill happens.  The is_warmed check
+        # (60 s TTL) prevents repeated warming of the same replica.
+        import threading as _t
+
+        def _worker():
+            try:
+                import urllib.request as _ur
+                import json as _json
+
+                url = f"http://{host}:{int(port)}/v1/chat/completions"
+                body = dict(payload)
+                body.setdefault("stream", False)
+                body.setdefault("max_tokens", 1)
+                if rewrite_model:
+                    body["model"] = replica_id
+                data = _json.dumps(body).encode("utf-8")
+                req = _ur.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+                # Only a served warm-up leaves a usable KV cache: mark the route
+                # warmed *after* a successful response, never on a failed one
+                # (a spare that could not start must stay eligible for a retry).
+                served = False
+                detail = ""
+                try:
+                    with _ur.urlopen(req, timeout=300) as resp:
+                        resp.read()
+                    served = True
+                except Exception as exc:
+                    detail = repr(exc)[:160]
+                if not served:
+                    log_api_event("replica_cache_warm_failed", {
+                        "affinity_key": affinity_key,
+                        "replica": replica_id,
+                        "port": int(port),
+                        "error": detail,
+                    })
+                    return
+                self.mark_warmed(affinity_key, replica_id)
+                log_api_event("replica_cache_warmed", {
+                    "affinity_key": affinity_key,
+                    "replica": replica_id,
+                    "port": int(port),
+                })
+            except Exception:
+                pass
+
+        _t.Thread(target=_worker, daemon=True, name=f"warm-{replica_id}").start()
 
     def health_of(self, target: str, *, cfg: object = None, probe: object = None, now: float | None = None) -> _TargetHealth:
         """Measure *target*, consulting the record and a rate-limited liveness probe."""
@@ -6391,6 +6588,11 @@ class ReplicaRouterState:
 
 REPLICA_ROUTER_STATE = ReplicaRouterState()
 
+#: Last time each spare route was warmed, so a burst of new conversations does
+#: not load every spare at once. Keyed by route id, guarded by its own lock.
+_SPARE_WARM_LAST: dict[str, float] = {}
+_SPARE_WARM_LOCK = threading.Lock()
+
 
 def _matrix_models_conflict(base_a: str, base_b: str, config_path: Path | str | None = None) -> bool:
     """True when two models cannot be resident together.
@@ -6500,6 +6702,32 @@ def reject_if_model_loading_request(
         pass
     if REPLICA_ROUTER_STATE.claim_loading(upstream_model_name, catalog, is_replica=is_replica):
         return False
+    # Another request owns the load: wait for it instead of bouncing this one with a 503.
+    # Agent clients treat that 503 as "provider overloaded" and switch model, which costs
+    # far more than the ~12 s a cold load takes. Bounded so a stuck load still fails.
+    try:
+        _wait_s = float(os.environ.get("LLM_SERVER_LOAD_WAIT_S", "60"))
+        _port_map = get_config_model_port_map(Path(DEFAULT_CONFIG_PATH))
+        _port = _port_map.get(str(upstream_model_name))
+        _deadline = time.monotonic() + max(0.0, _wait_s)
+        while _port and time.monotonic() < _deadline:
+            _TARGET_PROBE_CACHE.pop((str(upstream_model_name), int(_port)), None)
+            _probe2 = _probe_target_health_cached(
+                str(upstream_model_name),
+                pid=0,
+                port=int(_port),
+                state=_TargetState.READY,
+                capacity=_target_capacity(str(upstream_model_name)),
+                timeout_s=1.0,
+            )
+            if _probe2 is not None and _probe2.state is _TargetState.READY:
+                log_api_event("model_load_waited", {
+                    "model": upstream_model_name, "api_style": api_style,
+                    "waited_s": round(_wait_s - max(0.0, _deadline - time.monotonic()), 1)})
+                return False
+            time.sleep(0.5)
+    except Exception:
+        pass
     message = (
         f"Model '{upstream_model_name}' is loading; the first request owns the load. "
         "Retry this request when that load completes."
@@ -7337,6 +7565,75 @@ def _try_base_saturation_spillover(
     return candidate
 
 
+def _warm_spare_for_base(
+    base_model: ManagedModel,
+    payload: dict,
+    headers=None,
+    *,
+    config_path: Path | str | None = None,
+    swap_port: int | None = None,
+    cooldown_s: float = 600.0,
+) -> str | None:
+    """Prefill a spare route of *base_model* so a later switch does not prefill.
+
+    Warming is only useful once a conversation has content worth reusing, so the
+    first turn of a conversation is skipped (a single-message payload has no
+    prefix a second request would hit). Targets are the sibling routes of the
+    same model on *other* cards - a spare on the owner's own GPU would just
+    compete for VRAM - and each target is warmed at most once per *cooldown_s*,
+    which keeps a burst of new conversations from loading every spare at once.
+
+    Requires ``experimental.multi_instance_groups``: without the ``swap: false``
+    group the warm request would stop the route that is serving. Returns the
+    route that was warmed, or ``None``.
+    """
+    if not _multi_instance_groups_enabled() or not isinstance(payload, dict):
+        return None
+    messages = payload.get("messages")
+    if not isinstance(messages, list) or len(messages) < 2:
+        return None
+    try:
+        path = Path(config_path) if config_path is not None else Path(DEFAULT_CONFIG_PATH)
+        port_map = get_config_model_port_map(path)
+        if not port_map:
+            return None
+        owner = str(base_model.model_id)
+        required_stem = _route_pool_stem(owner)
+        owner_gpus = _route_cuda_gpu_sets(path).get(owner) or set()
+        affinity_key = resolve_request_affinity_key(owner, payload, headers or {})
+        REPLICA_ROUTER_STATE.record_payload(affinity_key, payload)
+    except Exception:
+        return None
+    now = time.monotonic()
+    for candidate in port_map:
+        if candidate == owner or _route_pool_stem(candidate) != required_stem:
+            continue
+        try:
+            candidate_gpus = _route_cuda_gpu_sets(path).get(candidate) or set()
+        except Exception:
+            candidate_gpus = set()
+        if candidate_gpus and owner_gpus and candidate_gpus.intersection(owner_gpus):
+            continue
+        if REPLICA_ROUTER_STATE.is_warmed(affinity_key, candidate, ttl_s=cooldown_s):
+            continue
+        with _SPARE_WARM_LOCK:
+            last = _SPARE_WARM_LAST.get(candidate, 0.0)
+            if last and (now - last) < cooldown_s:
+                continue
+            _SPARE_WARM_LAST[candidate] = now
+        REPLICA_ROUTER_STATE.warm_replica_async(
+            affinity_key,
+            candidate,
+            payload,
+            host="127.0.0.1",
+            port=int(swap_port or DEFAULT_PUBLIC_PORT),
+            model_id=owner,
+            rewrite_model=True,
+        )
+        return candidate
+    return None
+
+
 def select_replica_for_request(
     base_model: ManagedModel,
     payload: dict,
@@ -7354,6 +7651,24 @@ def select_replica_for_request(
     """Return (upstream_model_id, affinity_key, is_replica)."""
     cfg = get_model_replica_config(base_model, replica_defaults)
     if not cfg.enabled:
+        # Replica routing is off, but a warm spare can still pay off: with the
+        # multi-instance group opt-in the spare stays loaded next to the base, so
+        # a later switch reuses its KV instead of prefilling from zero.
+        try:
+            _warmed_spare = _warm_spare_for_base(
+                base_model,
+                payload,
+                headers,
+                config_path=config_path,
+                swap_port=public_port,
+            )
+            if _warmed_spare:
+                log_api_event(
+                    "replica_cache_warmed",
+                    {"model": base_model.model_id, "spare": _warmed_spare, "mode": "groups"},
+                )
+        except Exception:
+            pass
         return base_model.model_id, "", False
     now = time.monotonic()
     REPLICA_ROUTER_STATE.prune(now)
@@ -7373,6 +7688,11 @@ def select_replica_for_request(
     previous_response_id = str(payload.get("previous_response_id") or "").strip()
     mapped_response_replica = REPLICA_ROUTER_STATE.response_replica(previous_response_id) if previous_response_id else None
     affinity_key = resolve_request_affinity_key(base_model.model_id, payload, headers)
+    # Store the payload so a background warmer can replay it to an idle replica.
+    try:
+        REPLICA_ROUTER_STATE.record_payload(affinity_key, payload)
+    except Exception:
+        pass
     gpu_sets = _replica_gpu_sets(
         base_model, cfg,
         base_gpu_set=cached_model_gpu_sets(catalog or []).get(base_model.model_id),
@@ -7427,7 +7747,9 @@ def select_replica_for_request(
             _owner_busy = _owner_active >= _owner_cap
             _spill = None
             if _owner_busy:
-                for _m in _others:
+                # Prefer replicas that are already warmed for this conversation.
+                _warmed_first = sorted(_others, key=lambda m: not REPLICA_ROUTER_STATE.is_warmed(affinity_key, m))
+                for _m in _warmed_first:
                     try:
                         _cap = max(1, _target_capacity(_m))
                     except Exception:
@@ -7464,6 +7786,45 @@ def select_replica_for_request(
                 affinity_key, owner_now, _TransferReason.STICKY_REFRESH,
                 ttl_s=cfg.sticky_ttl_s, now=now,
             )
+            # Cache warming: if an idle replica exists, fire-and-forget a copy of
+            # the current prompt to it so it holds a warm KV cache.  When the
+            # owner later saturates, the spill target already has context and
+            # avoids a cold prefill.  Only warms when the replica has been idle
+            # for at least 60 s (idle_threshold_s default).
+            try:
+                _port_map = get_config_model_port_map(Path(config_path) if config_path is not None else Path(DEFAULT_CONFIG_PATH))
+                # Warming a sibling only pays off when llama-swap is allowed to
+                # keep it loaded next to the owner; otherwise the warm request
+                # evicts the route that is serving.  Behind the same opt-in that
+                # renders the swap:false group.
+                _warm_candidates = list(_others)
+                if _multi_instance_groups_enabled():
+                    _owner_stem = _route_pool_stem(owner_now)
+                    # Only a route on a different card can be a spare: warming a
+                    # sibling pinned to the owner's GPU would just OOM the card
+                    # the base already fills.
+                    _gpu_sets = _route_cuda_gpu_sets(Path(config_path) if config_path is not None else Path(DEFAULT_CONFIG_PATH))
+                    _owner_gpus = _gpu_sets.get(owner_now) or set()
+                    _warm_candidates.extend(
+                        _mid
+                        for _mid in _port_map
+                        if _mid != owner_now
+                        and _mid not in _warm_candidates
+                        and _route_pool_stem(_mid) == _owner_stem
+                        and not (_gpu_sets.get(_mid) or set()).intersection(_owner_gpus)
+                    )
+                for _m in _warm_candidates:
+                    _m_port = _port_map.get(_m)
+                    if not _m_port:
+                        continue
+                    REPLICA_ROUTER_STATE.warm_replica_async(
+                        affinity_key, _m, payload,
+                        host=public_host, port=int(_m_port),
+                        model_id=base_model.model_id,
+                    )
+                    break
+            except Exception:
+                pass
             _STATIC_ROUTE_LAST[owner_now] = now_sel
             with REPLICA_ROUTER_STATE.lock:
                 _STATIC_ROUTE_RECENT.setdefault(owner_now, []).append(now_sel)
@@ -16526,6 +16887,95 @@ def _already_loaded_route(
     return route_id, "already_loaded_variant"
 
 
+
+def _apply_request_compat(payload, args=None):
+    """Engine-compatibility fixes the gateway owns, applied before routing.
+
+    Same two fixes as the guard: reasoning effort medium -> high for Qwen4, and a clamp of
+    max_tokens to the engine's usable input (245,760) so a stale client window cannot 400.
+    """
+    try:
+        if not isinstance(payload, dict):
+            return payload
+        if "qwen4" not in str(payload.get("model") or "").lower():
+            return payload
+        changed = False
+        reasoning = payload.get("reasoning")
+        if isinstance(reasoning, dict) and str(reasoning.get("effort") or "").strip().lower() == "medium":
+            payload = dict(payload)
+            payload["reasoning"] = dict(reasoning, effort="high")
+            changed = True
+            log_api_event("reasoning_effort_remapped", {"model": payload.get("model"), "from": "medium", "to": "high", "entry": "gateway"})
+        if str(payload.get("reasoning_effort") or "").strip().lower() == "medium":
+            payload = dict(payload)
+            payload["reasoning_effort"] = "high"
+            changed = True
+            log_api_event("reasoning_effort_remapped", {"model": payload.get("model"), "from": "medium", "to": "high", "entry": "gateway"})
+        kwargs = payload.get("chat_template_kwargs")
+        if isinstance(kwargs, dict):
+            for key in ("reasoning_effort", "effort"):
+                if str(kwargs.get(key) or "").strip().lower() == "medium":
+                    payload = dict(payload)
+                    new_kwargs = dict(kwargs)
+                    new_kwargs[key] = "high"
+                    payload["chat_template_kwargs"] = new_kwargs
+                    changed = True
+                    log_api_event("reasoning_effort_remapped", {"model": payload.get("model"), "from": "medium", "to": "high", "entry": "gateway"})
+        try:
+            from llamacpp_stack.cli.model_groups import estimate_prompt_tokens as _est
+
+            ceiling = _ctx_ceiling_for_model(payload.get("model"))
+            estimate = _est(payload)
+            budget = max(1, ceiling - estimate - 1024)
+            for key in ("max_tokens", "max_output_tokens", "max_completion_tokens"):
+                value = payload.get(key)
+                if isinstance(value, int) and value > budget:
+                    payload = dict(payload)
+                    payload[key] = budget
+                    changed = True
+                    log_api_event("max_tokens_clamped", {"model": payload.get("model"), "field": key,
+                                                         "asked": value, "budget": budget,
+                                                         "prompt_est": estimate, "entry": "gateway"})
+        except Exception:
+            pass
+        return payload
+    except Exception:
+        return payload
+
+
+def _apply_model_group_selection(payload, args=None):
+    """Rewrite payload['model'] when it names a group of engines (experimental.model_groups).
+
+    The gateway owns the choice: capability first, then the lowest predicted latency with the
+    per-member rates measured on this host. Unknown names and non-dict payloads pass through.
+    """
+    try:
+        if not isinstance(payload, dict):
+            return payload
+        name = str(payload.get("model") or "").strip()
+        if not name:
+            return payload
+        conf = _load_server_config_payload(args) or {}
+        groups = (conf.get("experimental") or {}).get("model_groups") or {}
+        group = groups.get(name) if isinstance(groups, dict) else None
+        if not isinstance(group, dict):
+            return payload
+        from llamacpp_stack.cli.model_groups import choose_group_model
+
+        chosen, reason = choose_group_model(group, payload)
+        if chosen and chosen != name:
+            payload = dict(payload)
+            payload["model"] = chosen
+        log_api_event("model_group_selected", {"group": name, "model": chosen or name, "reason": reason})
+        return payload
+    except Exception as exc:
+        try:
+            log_api_event("model_group_failed", {"error": repr(exc)[:160]})
+        except Exception:
+            pass
+        return payload
+
+
 def select_model_route(
     model_name: str,
     catalog: list[ManagedModel],
@@ -16662,6 +17112,26 @@ def _next_llamaswap_guard_backend_port(public_port: int) -> int:
     return int(public_port) + 1000
 
 
+def _router_warmup_enabled() -> bool:
+    """True only when ``router_warmup.enabled`` is set in the server config.
+
+    The warm-up used to run unconditionally: it loaded every NInfer route at router start,
+    pinning a GPU before any client asked for a model. Loading on demand is llama-swap's
+    job, so this is opt-in now.
+    """
+    try:
+        payload = _load_server_config_payload(None)
+    except Exception:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    cfg = payload.get("router_warmup")
+    if not isinstance(cfg, dict):
+        return False
+    flag = cfg.get("enabled")
+    return flag is True or (isinstance(flag, str) and flag.strip().lower() in {"1", "true", "yes", "on"})
+
+
 def _start_ninfer_warmup(catalog_path: Path, host: str, port: int) -> None:
     """Load every NInfer route once, sequentially, after llama-swap is up.
 
@@ -16727,6 +17197,11 @@ def _start_ninfer_warmup(catalog_path: Path, host: str, port: int) -> None:
                 replicas = int((getattr(model, "server_overrides", {}) or {}).get("replicas") or 0)
             except Exception:
                 replicas = 0
+            # A single-route model (replicas 0) is a secondary loaded on demand.
+            # Warming it at router start would take the GPU of a replica and
+            # evict that replica, leaving the normal replica mode without one GPU.
+            if replicas <= 0:
+                continue
             derived = [model.model_id] + [
                 replica_model_id(model.model_id, idx) for idx in range(replicas)
             ]
@@ -16760,6 +17235,112 @@ def _start_ninfer_warmup(catalog_path: Path, host: str, port: int) -> None:
     _threading.Thread(target=_run, daemon=True, name="ninfer-warmup").start()
 
 
+_CTX_CEILING_CACHE: dict[str, object] = {"mtime": None, "map": {}}
+
+
+def _ctx_ceiling_for_model(model_id: str | None) -> int:
+    """Usable input window for a model, read from the catalog (published ctx_size).
+
+    Cached on the catalog's mtime: this runs on every chat request, and a stat() is far
+    cheaper than parsing JSON. Falls back to the historical 245,760 only when the model is
+    unknown, so behaviour never regresses for entries the catalog does not describe.
+    """
+    fallback = 245760
+    try:
+        import json as _json_ctx
+        import os as _os_ctx
+
+        path = _os_ctx.path.join(_os_ctx.path.expanduser("~"), ".local", "state",
+                                 "llm-server", "catalog.json")
+        mtime = _os_ctx.stat(path).st_mtime
+        cache = _CTX_CEILING_CACHE
+        if cache.get("mtime") != mtime:
+            mapping: dict[str, int] = {}
+            with open(path, "r", encoding="utf-8") as fh:
+                for item in _json_ctx.load(fh):
+                    try:
+                        cid = str(item.get("model_id") or "")
+                        ctx = int(item.get("ctx_size") or 0)
+                        if cid and ctx > 0:
+                            mapping[cid] = ctx
+                    except Exception:
+                        continue
+            cache["mtime"] = mtime
+            cache["map"] = mapping
+        mapping = cache.get("map") or {}
+        if model_id and str(model_id) in mapping:
+            return int(mapping[str(model_id)])
+        # A variant (__gpuN / __replica_N) inherits its base's window.
+        base = str(model_id or "").split("__", 1)[0]
+        if base and base in mapping:
+            return int(mapping[base])
+    except Exception:
+        pass
+    return fallback
+
+
+def _rewrite_engine_compat_body(body):
+    """Fix what the Qwen4 engines reject, before the guard forwards the request.
+
+    1. Qwen4's template accepts reasoning efforts xhigh/high/low/off; clients send "medium" in
+       three shapes (flat `reasoning_effort`, `reasoning.effort`, `chat_template_kwargs`).
+    2. The engine reserves 16,384 positions of its 262,144 for the draft pool, so the usable
+       input is 245,760. A client that computes `max_tokens = context - prompt` from a stale
+       262,144 window overshoots, and the engine answers 400 without ever truncating. Clamp
+       here so the request succeeds without client cooperation.
+    """
+    try:
+        if not body:
+            return body
+        import json as _json
+
+        payload = _json.loads(body)
+        if not isinstance(payload, dict):
+            return body
+        if "qwen4" not in str(payload.get("model") or "").lower():
+            return body
+        changed = False
+        reasoning = payload.get("reasoning")
+        if isinstance(reasoning, dict) and str(reasoning.get("effort") or "").strip().lower() == "medium":
+            payload["reasoning"] = dict(reasoning, effort="high")
+            changed = True
+            log_api_event("reasoning_effort_remapped", {"model": payload.get("model"), "from": "medium", "to": "high", "entry": "guard"})
+        if str(payload.get("reasoning_effort") or "").strip().lower() == "medium":
+            payload["reasoning_effort"] = "high"
+            changed = True
+            log_api_event("reasoning_effort_remapped", {"model": payload.get("model"), "from": "medium", "to": "high", "entry": "guard"})
+        kwargs = payload.get("chat_template_kwargs")
+        if isinstance(kwargs, dict):
+            for key in ("reasoning_effort", "effort"):
+                if str(kwargs.get(key) or "").strip().lower() == "medium":
+                    kwargs = dict(kwargs)
+                    kwargs[key] = "high"
+                    payload["chat_template_kwargs"] = kwargs
+                    changed = True
+                    log_api_event("reasoning_effort_remapped", {"model": payload.get("model"), "from": "medium", "to": "high", "entry": "guard"})
+        try:
+            from llamacpp_stack.cli.model_groups import estimate_prompt_tokens as _est
+
+            ceiling = _ctx_ceiling_for_model(payload.get("model"))
+            estimate = _est(payload)
+            budget = max(1, ceiling - estimate - 1024)
+            for key in ("max_tokens", "max_output_tokens", "max_completion_tokens"):
+                value = payload.get(key)
+                if isinstance(value, int) and value > budget:
+                    payload[key] = budget
+                    changed = True
+                    log_api_event("max_tokens_clamped", {"model": payload.get("model"), "field": key,
+                                                         "asked": value, "budget": budget,
+                                                         "prompt_est": estimate, "entry": "guard"})
+        except Exception:
+            pass
+        if not changed:
+            return body
+        return _json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    except Exception:
+        return body
+
+
 def run_llamaswap_guard(args) -> int:
     """Run llama-swap behind a small guard proxy that blocks upstream static autoloads."""
     listen_host = str(getattr(args, "listen_host", None) or getattr(args, "public_host", None) or DEFAULT_PUBLIC_HOST)
@@ -16778,11 +17359,14 @@ def run_llamaswap_guard(args) -> int:
     ]
     child = subprocess.Popen(child_cmd)
     try:
-        _start_ninfer_warmup(
-            Path(getattr(args, "catalog", None) or DEFAULT_CATALOG_PATH),
-            backend_host,
-            backend_port,
-        )
+        if _router_warmup_enabled():
+            _start_ninfer_warmup(
+                Path(getattr(args, "catalog", None) or DEFAULT_CATALOG_PATH),
+                backend_host,
+                backend_port,
+            )
+        else:
+            log_api_event("router_warmup_skipped", {"reason": "router_warmup.enabled is off"})
     except Exception:
         pass
 
@@ -16810,6 +17394,7 @@ def run_llamaswap_guard(args) -> int:
                 return
             length = int(self.headers.get("Content-Length") or "0")
             body = self.rfile.read(length) if length > 0 else None
+            body = _rewrite_engine_compat_body(body)
             asset_path = self.path
             if asset_path.startswith("/assets/") or asset_path in {"/site.webmanifest", "/favicon.ico"}:
                 asset_path = "/ui" + asset_path
@@ -16823,6 +17408,40 @@ def run_llamaswap_guard(args) -> int:
                     stream=True,
                     timeout=(5, None),
                 )
+                # The engine reports the exact prompt size when it refuses a request for
+                # context overflow. The estimate-based clamp cannot see tool schemas, so this
+                # precise fallback re-sends the same request with a max_tokens that fits.
+                if upstream.status_code == 400 and body:
+                    try:
+                        import json as _json2
+                        import re as _re2
+
+                        _m2 = _re2.search(rb"prompt \((\d+) tokens\)", upstream.content or b"")
+                        if _m2:
+                            _n2 = int(_m2.group(1))
+                            _payload2 = _json2.loads(body)
+                            _new2 = max(1, _ctx_ceiling_for_model(_payload2.get("model")) - _n2)
+                            _changed2 = False
+                            for _k2 in ("max_tokens", "max_output_tokens", "max_completion_tokens"):
+                                _v2 = _payload2.get(_k2)
+                                if isinstance(_v2, int) and _v2 > _new2:
+                                    _payload2[_k2] = _new2
+                                    _changed2 = True
+                            if _changed2:
+                                log_api_event("max_tokens_reclamped_from_engine", {
+                                    "model": _payload2.get("model"), "engine_prompt_tokens": _n2,
+                                    "max_tokens": _new2, "path": self.path.split("?", 1)[0]})
+                                upstream.close()
+                                upstream = requests.request(
+                                    self.command,
+                                    target_url,
+                                    headers=_proxy_headers_safe(dict(self.headers)),
+                                    data=_json2.dumps(_payload2, ensure_ascii=False).encode("utf-8"),
+                                    stream=True,
+                                    timeout=(5, None),
+                                )
+                    except Exception:
+                        pass
             except Exception as exc:
                 message = f"llama-swap guard backend error: {exc}"
                 log_api_event("llamaswap_guard_backend_error", {"method": self.command, "path": self.path, "error": str(exc)})
@@ -19040,7 +19659,7 @@ def start_ctx_metadata_server(args):
 
         def _handle_openai_chat_completions(self):
             _phase: dict[str, float] = {"t0": time.perf_counter()}
-            payload = self._read_json_body()
+            payload = _apply_model_group_selection(_apply_request_compat(self._read_json_body(), args), args)
             _phase["body"] = time.perf_counter()
             request_id = f"chat_req_{uuid.uuid4().hex}"
             log_api_event("openai_chat_request", {"request_id": request_id, "payload": _summarize_api_payload_for_log(payload)})
@@ -20311,7 +20930,7 @@ def start_ctx_metadata_server(args):
                 _dedup_send_json_with_header(self, final_payload, status=200, dedup_header="miss")
 
         def _handle_openai_responses(self):
-            payload = self._read_json_body()
+            payload = _apply_model_group_selection(_apply_request_compat(self._read_json_body(), args), args)
             _dedup_key_resp = None
             _dedup_principal_resp = ""
             _dedup_cfg_resp_dup = None

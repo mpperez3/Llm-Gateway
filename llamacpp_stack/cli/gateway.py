@@ -999,6 +999,68 @@ def get_public_endpoint_status(host=DEFAULT_PUBLIC_HOST, port=DEFAULT_PUBLIC_POR
 # HTTP handlers (ThreadingHTTPServer + GuardHandler) - minimal wiring
 # ---------------------------------------------------------------------------
 
+def _rewrite_engine_compat_body(body):
+    """Fix what the Qwen4 engines reject, before the guard forwards the request.
+
+    1. Qwen4's template accepts reasoning efforts xhigh/high/low/off; clients send "medium" in
+       three shapes (flat `reasoning_effort`, `reasoning.effort`, `chat_template_kwargs`).
+    2. The engine reserves 16,384 positions of its 262,144 for the draft pool, so the usable
+       input is 245,760. A client that computes `max_tokens = context - prompt` from a stale
+       262,144 window overshoots, and the engine answers 400 without ever truncating. Clamp
+       here so the request succeeds without client cooperation.
+    """
+    try:
+        if not body:
+            return body
+        import json as _json
+
+        payload = _json.loads(body)
+        if not isinstance(payload, dict):
+            return body
+        if "qwen4" not in str(payload.get("model") or "").lower():
+            return body
+        changed = False
+        reasoning = payload.get("reasoning")
+        if isinstance(reasoning, dict) and str(reasoning.get("effort") or "").strip().lower() == "medium":
+            payload["reasoning"] = dict(reasoning, effort="high")
+            changed = True
+            log_api_event("reasoning_effort_remapped", {"model": payload.get("model"), "from": "medium", "to": "high", "entry": "guard"})
+        if str(payload.get("reasoning_effort") or "").strip().lower() == "medium":
+            payload["reasoning_effort"] = "high"
+            changed = True
+            log_api_event("reasoning_effort_remapped", {"model": payload.get("model"), "from": "medium", "to": "high", "entry": "guard"})
+        kwargs = payload.get("chat_template_kwargs")
+        if isinstance(kwargs, dict):
+            for key in ("reasoning_effort", "effort"):
+                if str(kwargs.get(key) or "").strip().lower() == "medium":
+                    kwargs = dict(kwargs)
+                    kwargs[key] = "high"
+                    payload["chat_template_kwargs"] = kwargs
+                    changed = True
+                    log_api_event("reasoning_effort_remapped", {"model": payload.get("model"), "from": "medium", "to": "high", "entry": "guard"})
+        try:
+            from llamacpp_stack.cli.model_groups import estimate_prompt_tokens as _est
+
+            ceiling = 245760
+            estimate = _est(payload)
+            budget = max(1, ceiling - estimate - 1024)
+            for key in ("max_tokens", "max_output_tokens", "max_completion_tokens"):
+                value = payload.get(key)
+                if isinstance(value, int) and value > budget:
+                    payload[key] = budget
+                    changed = True
+                    log_api_event("max_tokens_clamped", {"model": payload.get("model"), "field": key,
+                                                         "asked": value, "budget": budget,
+                                                         "prompt_est": estimate, "entry": "guard"})
+        except Exception:
+            pass
+        if not changed:
+            return body
+        return _json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    except Exception:
+        return body
+
+
 def _proxy_headers_safe(headers: dict) -> dict:  # type: ignore[no-untyped-def]
     return {k: v for k, v in headers.items() if k.lower() not in {"host", "connection", "content-length", "accept-encoding"}}
 
@@ -1074,6 +1136,7 @@ def run_llamaswap_guard(args) -> int:  # type: ignore[no-untyped-def]
                 return
             length = int(self.headers.get("Content-Length") or "0")
             body = self.rfile.read(length) if length > 0 else None
+            body = _rewrite_engine_compat_body(body)
             try:
                 if self.command == "POST":
                     _raw = body if body is not None else b""

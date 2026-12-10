@@ -1,0 +1,99 @@
+---
+name: llm-server-replica-routing
+description: "Use when requests cluster on one replica."
+version: 1.0.0
+author: Hermes Agent
+license: MIT
+metadata:
+  hermes:
+    tags: [llamacpp, replicas, routing, affinity, ninfer]
+    related_skills: [systematic-debugging]
+---
+
+# Replica routing in llamacpp-stack
+
+## When to use
+- User asks why several requests landed on the same replica while another is idle.
+- Diagnosing conversation affinity, spill, or sticky-owner behavior.
+- Checking NInfer base/replica selection.
+- A model answers but has **no replica at all** ("por que no carga replica?").
+
+## Why a model gets no replica — check in this order
+1. **Global gate.** `replicas.enabled` in the settings file. While it is `false` the renderer emits no replica for any model, no matter what the entry asks for. This is the usual answer when the user is sure replicas "are configured".
+2. **Per-model gate.** `server_overrides.replicas` must be a **dict** (`{"enabled": true, "max": 2}`); an int is silently ignored and the global block wins (pitfall below). An entry with no `replicas` key simply renders the base route.
+3. **Placement.** `placement: exclusive_gpus` needs a whole free card of at least `gpu_capacity_mib − safety_vram_mib` (e.g. 24,564 − 2,048 = 22,516 MiB). A warm ~21 GiB pack on card 0 leaves only the other cards, so the answer is often "it would go to the free card" — verify that card really is free (`nvidia-smi`) rather than assuming the idle TTL freed it.
+4. **Cost check before promising anything.** Every replica is its own process with its own KV pool (262,144 at int8 ≈ 3 GiB on top of the weights), so N replicas occupy N cards for that model while warm and leave none for anything else. Say this when the user asks for 2 replicas of a 21 GiB model on a 2-card box.
+5. **Confirm with the status builder, not with hope.** The replica status lines come from `replica.replica_status_lines` / `get_model_replica_config`: per model they read either `N replica(s), gpus_per_replica=…, gpu_sets=…` or `replicas enabled but no replica card - <refusal> (gpus_per_replica=…, max=…)`. Quote that line; it distinguishes a disabled gate from a capacity refusal instead of guessing.
+
+Also state what a replica does *not* buy: it serves **different** conversations (and concurrent overflow), never a single conversation faster — with `max_concurrency: 1` for long context, one conversation can never spill.
+
+## Mental model
+- The NInfer path serves a base plus published `__replica_N` routes.
+- Each conversation binds to one owner through an affinity key.
+- An owned conversation stays sticky while the owner still has a free lane.
+- Spill happens only when the owner's active count reaches its route capacity.
+- Route capacity comes from the rendered route command (`--max-concurrency`, `--parallel`, or `--max-num-seqs`), not from the global admission limit.
+- Sequential requests do not saturate a 2-lane owner, so they stay on the owner to preserve KV cache. An idle replica is for concurrent overflow or for a different conversation.
+- Cache warming: when the owner serves a request and an idle replica exists (idle >=60s), a background thread sends a fire-and-forget copy of the prompt to the idle replica. The replica processes it and builds a partial KV cache (including triggering a model load if cold). When the owner later saturates, the spill target already has context and avoids a cold prefill. This is core (non-experimental). Warming targets any idle replica including cold ones — having the model loaded and a partial KV cache is always better than a completely cold replica. The warm-up request sets max_tokens=1, stream=False to minimize cost. Spill prefers already-warmed replicas.
+
+## Affinity keys
+- Explicit session/thread/agent headers win first.
+- Without them, the fallback uses the agent fingerprint plus the first user message.
+- Requests with the same first user message and no session id collapse into one conversation. If independent requests share a prompt, give them distinct session or thread ids.
+
+## Diagnostics
+1. Read recent `openai_chat_route_decision` events: upstream model, affinity key, and whether it is a replica.
+2. Check `/api/replicas` for configured GPU sets and published replica ids.
+3. Check the rendered route command for the capacity flags.
+4. Look for `replica_spill_concurrent` and `replica_round_robin` events.
+5. Confirm `request_finished` is releasing `_STATIC_ROUTE_RECENT` entries on every exit path.
+
+## Serving stability (read before touching replicas on a shared rig)
+- **Published `__gpuN` variants + replicas + idle_gpu_warmer make llama-swap swap the whole model between requests.** llama-swap keeps one model resident per recipe, so every route flip (`__gpu0` -> `__replica_0` -> base) stops the ninfer process and reloads all 13 GiB. Signature: TTFT 12-27 s on a prompt that prefills in <1 s, plus `server stopped` / `loading weights | 13.3 GiB` in the router log after nearly every request. Fix for single-model serving: `replicas.enabled=false` with `max: 0` and `experimental.idle_gpu_warmer.enabled=false` in conf.json, then prove it with 5 back-to-back requests and `grep -c 'server stopped' router.log` == 0.
+- Disabling replicas per model with `server_overrides.replicas = 0` (an int) is silently ignored: `get_model_replica_config` only reads a dict there, so the global block wins and replicas stay on. Set `replicas.enabled=false` in conf.json instead.
+- `idle_gpu_warmer` warms `__gpuN` route variants, which are separate llama-swap models. That is the churn generator: it keeps loading 13 GiB copies of the same model and evicting the one your request is using.
+- Never judge speed from llama-swap or vLLM log throughput lines — they are 10 s window averages including idle time. Measure by streaming (TTFT + wall clock); see the `llm-server-remote-rig-setup` skill and its `scripts/bench_api.py`.
+
+## Long-context routing (prompts above ~120k tokens)
+- Set `max_concurrency: 1` for long-context profiles. Prefix reuse needs the whole prefix to fit one lane's share of the device KV; with two lanes each gets half and a 200k prefix can never be checkpointed, so every turn is reprocessed from scratch. Measured on the rig: same 210k prompt, 2 lanes = 448 s twice, 1 lane = 436 s then **1.97 s** (engine log: `cache 210,616 (100.0%, turn closure)`).
+- Consequence for routing: with one lane per process, spill can never fire for the same conversation, so replicas only serve *different* conversations. Size replicate count to concurrent conversations, not to peak lanes.
+- Do not raise concurrency to get parallelism when prompts are long. Parallelism for long-context work comes from one process per GPU plus affinity routing; lanes inside one process trade away the prefix cache, which is worth far more than the extra lane.
+- A conversation whose second turn queues is correct behaviour here, not a bug: the queue costs one TTFT, the reprocess costs minutes.
+
+## Placement: one model per card is physics, not a pin
+- Catalog entries must **not** carry a hard `gpu` value. The renderer already publishes one route variant per card (`<model>__gpuN`); `select_model_route` keeps the base route unless its pinned card cannot host the model, then picks a free variant and logs `route_variant_selected` (reasons: `pinned_free`, `variant_gpuN`, `pinned_busy`).
+- Two packs of ~20-24 GiB cannot share a 24 GiB card, so when both are warm each sits on its own card. That is arithmetic, not a layout policy; the idle TTL is what frees a card again. Say this when the user asks why "there is one model per GPU" — do not defend it as intended placement.
+- Variant movement is the churn source above. For a single-model setup prefer `replicas.enabled=false` + warmer off (no route flip at all) over pinning `gpu`, which silently removes placement for every future model too.
+- A second engine published as its own model is a different model to llama-swap: it will evict the other one off a card when it loads, which is correct behaviour and the reason a warm fallback is not guaranteed to stay warm.
+
+## Pitfalls
+- Do not expect sequential requests to load-balance across replicas; sticky ownership protects KV cache.
+- Cache warming verification: send two sequential requests with the same first user message. The first binds to an owner (round-robin), the second is sticky. Check `api-requests.log` for `warming_try` (shows `_others` list and spill status) followed by `replica_cache_warmed` (shows which replica was warmed and its port). If `warming_try` appears but no `replica_cache_warmed`, the warming thread likely failed silently (cold replica, network error, or port mismatch).
+- Capacity 2 means two active lanes, not one request total.
+- Fallback affinity conflation can make independent same-prompt requests behave like one conversation.
+- `_target_capacity` must resolve against the active config path; the wrong path can default to 1 and distort spill timing.
+- If a ninfer model renders as `llama-server` instead of `ninfer-server` in config.yaml, check `_normalize_model_backend` for `.ninfer` extension handling and verify the catalog `backend` field is `"ninfer"`. The function falls through to `llama.cpp` for unknown extensions.
+- All replicas (base, replica_0, replica_1) can fail independently with exit code 1. Check the router log for `ExitError` per route name and the FATAL line for the specific cause.
+- `request_finished` pops one recent-entry bucket item; missing calls on error paths leave stale busy counts.
+- Warming only fires in the sticky path, never on round-robin; on a spill the spill request itself warms the target. The warm call is a daemon thread with max_tokens=1, stream=False, and `is_warmed` uses a 60 s TTL so the same replica is not re-warmed. Probe a candidate replica's health before spilling to it.
+
+## Verification
+See `references/routing-diagnostics.md`.
+
+## Remote deployment pitfalls (RTX 3090, CUDA 13.0 legacy build)
+- `CUDA_VISIBLE_DEVICES=` (empty string) in `/etc/environment` blocks ALL CUDA programs: `cuInit` returns `CUDA_ERROR_NO_DEVICE`. Fix: set `CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6` in the user env file and `~/.bashrc`.
+- The ninfer-server wrapper must use `--device 0` (not the physical GPU ID) because `CUDA_VISIBLE_DEVICES` already restricts to one GPU. Passing the physical ID causes "invalid CUDA device id".
+- Catalog `server_overrides` keys map 1:1 to CLI flags for the backend. Keys not supported by the built binary (e.g. `gdn_state_fp16`, `derive_session_keys`, `auto_long_anchors`, `vision_residency`, `replicas`, `kv_device_tokens` combined with `kv_capacity`) cause `unknown argument` errors and the route fails to start. Remove unsupported keys from the catalog entry for the target build.
+- `kv-dtype` must match GPU compute capability: `rk4v4`/`rk4v4-e8` require CC 8.9+ (RTX 4090). On RTX 3090 (CC 8.6) use `int8` or `fp8`.
+- `k8v4` requires SM120 (Blackwell). On Ampere use `int8`.
+- `--kv-capacity` and `--kv-device-tokens` cannot be combined.
+- `--no-cuda-graph` is a workaround, not a default: on CUDA 13.0 legacy builds `preparing CUDA graphs` can fail at startup, but leaving it set costs ~15% decode (82.8 vs 95.1 tok/s). Remove it as soon as the build starts cleanly.
+- The manager-start wrapper must pass `--server-config` explicitly, otherwise `_args_server_config_path` returns None and falls back to a heimdall path.
+- `PYTHONPATH` must include the repo dir. The remote may have an old `~/llamacpp_stack/` (underscore) that shadows the new `~/llamacpp-stack/` (hyphen). Always `cd ~/llamacpp-stack` before running.
+- After removing heimdall-gateway, symlinks to `/opt/heimdall-gateway/` break. Find alternatives in `~/llmBench/` or `/opt/llamacpp-superserver.pre-heimdall-migration-*/`.
+- `get_loaded_model_ids()` does not work with llama-swap v199 (status is None for replicas). Do not rely on it for loaded checks.
+- `build_llama_server_command` is reassigned at module load from `server_commands` (line ~26114, wrapped in try/except). If the import fails silently, the `_cli_impl` fallback is used, which does NOT check for ninfer backend. Verify with `cli.build_llama_server_command.__module__`.
+- `_normalize_model_backend` must handle `.ninfer` extension; otherwise ninfer models are rendered as `llama-server` with `--ninfer` flag.
+
+## Related design notes
+- Cache warming (idle replica prefill): `references/cache-warming-design.md`.

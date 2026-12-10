@@ -1,7 +1,7 @@
 ---
 memory_file: events
 version: 1
-updated: 2026-11-12
+updated: 2026-12-09
 load: on_demand
 scope: repo
 ---
@@ -12,6 +12,32 @@ Formato: `fecha · evento · resultado · evidencia`.
 
 Este fichero es un log, no un documento: se añade, no se reescribe. Mantener ≤ 60 entradas;
 al pasar de ahí, mover las más antiguas a `events-<año>.md`.
+
+## 2026-12
+
+- **2026-12-10** · Promocionado el pack **GSQ-RCO IQ3_XXS** (27,93 GiB, sha256 verificado) a producción: `ctx` 393.216 (publica **376.832**, +35 %), KV `k8v4`, `spec 6`, visión. Pesos en tarjeta 14,8 GB frente a 20,2 del IQ4_XS. Verificado en producción: 80k → prefill 9.758 / decode 238; aguja a **339k tokens** con documento real → prefill 9.175 / decode 251,5 y código recuperado; visión transcribe la tabla y calcula bien la media; **0/4 bucles** en prosa, código, JSON y CoT. Evidencia: `post_promote.py`, logs `/tmp/basalt-pre.log`. · El 'acantilado a 300k' anterior era un contenedor huérfano ocupando 14,8 GB de la GPU 1: con la tarjeta limpia la colocación dice `every expert is resident` y no hay caída.
+- **2026-12-09 (noche, 3)** · Basalt en producción pasa a `--kv k8v4` con ctx 294.912 (publica 278.528) y `--spec 6`. Medido en la GPU 1 a 80k tokens: k8v4 decodifica 250 t/s (int8: 241) y la aguja a 80k se recupera; barrido de especulación: spec6 251,6 · spec8 243,7 · spec0 160,8 · spec6+relaxed 234,1 → la especulación vale +56 % y el pack prefiere 6 drafts con drafter DFly2/DSpark. Evidencia: `spec_sweep.json`, `k8v4_check.py`.
+- **2026-12-09 (noche, 2)** · Corregido el 503 "first request owns the load" que hacía saltar a los clientes a otro modelo: el gateway espera la carga (60 s) en vez de rechazar. Aplicado `--fit-max-tokens` y `--answer-room auto` en Basalt (verificado: 107.871 tokens de prompt con `max_tokens` 200.000 → 200 OK) y **revertido** `--reasoning-budget-tokens` global, que convertía "Di OK" en 111,6 s. Palanca de contexto medida: KV `k8v4` sube a 294.912 y con visión en CPU o `q4_0` llega a 393.216; `--parallel` descartado (no cabe con visión a 262k); `--model-cache-mib` no aplica porque el ciclo de vida lo lleva llama-swap.
+- **2026-12-09 (noche)** · A/B riguroso Basalt vs Nefon (3 repeticiones, caché fría forzada con nonce, alternancia A/B, telemetría de GPU: ambos a ~2.700 MHz y 60 °C). Medianas a 80k tokens: Basalt decode 241,4 t/s y prefill 11.174; Nefon base 187,1 y 9.163; Nefon+photon 161,5 y **37.616**. Resultado: Basalt gana decodificación en todas las bandas (+10/+23/+29 %); photon multiplica el prefill ×4,1 pero cuesta −14 % de decode. Evidencia: `/mnt/workvol2/nefon/ab_base2.json`, `ab_photon.json`.
+- **2026-12-09 (tarde)** · Visión con EXL3 verificada: Nefon **no tiene** torre de visión (cero código, cero flags), pero `exllamav3` v1.7.1 sí (`Qwen4MoeVLModel` + torre Qwen3.5-VL). Probado con el pack abliterado EXL3 4bpw en GPU 1: transcribe bien nuestra tabla de notas. Rendimiento medido en 4090: exllamav3 decodifica 173-179 t/s y prefill 1,6k t/s a 9,8k; Nefon 187-223 y 4,2k; Basalt 157-313 y 6,6-10,2k. Evidencia: `/mnt/workvol2/nefon/bench_exl3.json`, logs en `/tmp/exl3vision.log` y `/tmp/exl3bench.log`. · Resultado: EXL3+visión es viable, como motor secundario en GPU 1; no mejora a Basalt en prefill.
+- **2026-12-09** · Se prueba Nefon (`catonooka/nefon`) + pack Heretic-Abliterated EXL3 4.0bpw
+  en la GPU 1 con el servicio en mantenimiento (Qwen4-35B-A3B-Basalt público en GPU 0).
+  Resultado: compila (sm_89, CUDA 13.4) y carga limpio (23,4 GiB de arena, 470 k tokens de KV,
+  128 shards n-gram, ~7 min), decodifica ~220 tok/s, pero **la salida es degenerada en todos los
+  modos** (greedy, temp 0,6, thinking off/low, chat y Anthropic, arena grande y pequeña, con y
+  sin prefix ring) y el motor **no soporta visión**. Descartado. Evidencia: logs en
+  `/mnt/workvol2/nefon/serve4.log` y `serve5.log`, binario en
+  `/mnt/workvol2/nefon/nefon/nefon/build/nefon-serve`.
+- **2026-12-08 (tarde)** · Se publica Qwen4 con dos motores en paralelo: Basalt-Ada IQ4_XS en GPU 0
+  y NInfer IQ4_XS en GPU 1, ambos a 262.144, tras medir 3 pasadas por motor. · Resultado: Basalt gana
+  prefill (11,1k vs 7,1k t/s) y TTFT (−31/−36%), decode empatado (344 vs 333); 342,9 y 336,2 tok/s por
+  el path público. · Evidencia: `docs/QWEN4-NINFER-4090.md`, `ab-results.jsonl`.
+- **2026-12-08** · Llega Qwen4-35B-A3B y se busca su mejor configuración en una sola 4090. ·
+  Resultado: `docs/QWEN4-NINFER-4090.md` con la config medida (UD-IQ4_XS 20,15 GiB, tabla
+  n-gram IQ4_NL en RAM, MTP 2 drafts + lookup 15, KV rk8v4, 262.144, `prefill-chunk 4096`):
+  **329 t/s** en 8 prompts reales y **279 t/s** con 165 k de contexto, frente a 158 y 128 del
+  27B actual. Descartados por OOM a 262 K: `--kv-resident all` y el drafter DFlash2 injertado.
+  3 drafts MTP es peor que 2. · Evidencia: `qwen4-bench-results.jsonl`.
 
 ## 2026-11
 

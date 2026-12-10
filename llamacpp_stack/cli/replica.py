@@ -117,6 +117,9 @@ def _write_config_atomic(path: Path | str, data: dict, *, allow_shrink: bool = F
     re-render into a loud failure instead of a silent overwrite.
     """
     path = Path(path)
+    # Keep the opt-in multi-instance group membership in sync on every write,
+    # whatever the writer (full render, single-route ensure, single-route drop).
+    refresh_multi_instance_groups(data)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     tmp = Path(tmp_name)
     try:
@@ -388,6 +391,72 @@ def split_gpu_route_variant(model_id: str) -> tuple[str | None, int]:
     if not match:
         return None, -1
     return str(match.group("base")), int(match.group("gpu"))
+
+
+def pool_stem(route_id: str) -> str:
+    """Base model id for any published route.
+
+    Strips both derived-route suffixes (``__replica_N`` and ``__gpuN``) so the
+    renderer and the router can tell which routes run the same weights.
+    """
+    stem = replica_base_model_id(route_id)
+    base, gpu = split_gpu_route_variant(stem)
+    if base is not None and gpu >= 0:
+        return base
+    return stem
+
+
+def multi_instance_groups_enabled() -> bool:
+    """``experimental.multi_instance_groups``, read at call time.
+
+    Opt-in and off by default: the switch decides whether several routes of one
+    model may stay loaded at once. Read per call so flipping it applies to the
+    next render without a restart.
+    """
+    try:
+        from llamacpp_stack import _cli_impl as _impl
+
+        fn = getattr(_impl, "_multi_instance_groups_enabled", None)
+        return bool(fn()) if fn is not None else False
+    except Exception:
+        return False
+
+
+def refresh_multi_instance_groups(data: dict) -> None:
+    """(Re)build llama-swap's ``groups`` block from the routes in *data*.
+
+    Every route that runs the same weights (base, ``__gpuN``, ``__replica_N``)
+    becomes a member of a group with ``swap: false``, so asking llama-swap for a
+    sibling route no longer stops the route that is serving. That is what a KV
+    warm-up needs: without the group, warming a spare evicted the live route and
+    every switch paid a full weight reload (12-27 s of TTFT in practice).
+
+    Idempotent and driven by the routes actually present, so every writer - full
+    render or single-route ensure/drop - converges on the same membership.
+    """
+    if not isinstance(data, dict):
+        return
+    models = data.get("models")
+    if not isinstance(models, dict) or not multi_instance_groups_enabled():
+        data.pop("groups", None)
+        return
+    pools: dict[str, list[str]] = {}
+    for route_id in models:
+        pools.setdefault(pool_stem(str(route_id)), []).append(str(route_id))
+    groups = {
+        f"{stem}__pool": {
+            "swap": False,
+            "exclusive": False,
+            "persistent": False,
+            "members": members,
+        }
+        for stem, members in sorted(pools.items())
+        if len(members) > 1
+    }
+    if groups:
+        data["groups"] = groups
+    else:
+        data.pop("groups", None)
 
 
 def is_gpu_route_variant_id(model_id: str) -> bool:

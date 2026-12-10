@@ -242,6 +242,20 @@ def test_no_second_skill_tree_with_stale_copies():
         if not candidate.is_dir():
             continue
         for skill_md in candidate.glob("*/SKILL.md"):
+            # Un enlace no puede divergir: es el mismo inodo, así que no duplica. Solo es un
+            # problema si apunta fuera de las raíces de skills del repo o a otra skill. El
+            # enlace puede estar en el fichero o en el directorio, según cómo se creó.
+            if skill_md.is_symlink() or skill_md.parent.is_symlink():
+                target = skill_md.resolve()
+                roots = (SKILLS, ROOT / ".agents" / "skills", ROOT / ".hermes" / "skills")
+                inside = any(target.is_relative_to(r.resolve()) for r in roots if r.exists())
+                assert inside, (
+                    f"{skill_md.relative_to(ROOT)} apunta fuera de las raíces de skills del repo: {target}"
+                )
+                assert target.parent.name == skill_md.parent.name, (
+                    f"{skill_md.relative_to(ROOT)} apunta a otra skill: {target}"
+                )
+                continue
             name = skill_md.parent.name
             canonical = SKILLS / name / "SKILL.md"
             assert not canonical.exists(), (

@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# llama-swap wrapper for Basalt/NInfer on hosts WITHOUT docker — rootless podman, no CDI.
+#   ninfer-server --port 18090 --gpu 0 --artifact /path/model.basalt [extra flags]
+#
+# Same contract as the docker wrapper (--port/--artifact/--gpu + flags forwarded verbatim,
+# host paths beside the model become /models/<name>, anything else gets /auxN), but the GPU
+# reaches the container the hard way: this host has podman 4.9 with no nvidia-ctk and no CDI
+# spec, so `--gpus` does not exist. Binding /dev/nvidia* plus the host's driver libraries is
+# the equivalent that works rootless and unprivileged.
+#
+# Two engines behind one flag:
+#   *.basalt -> basalt-ada (sm_89 fork, needs glibc 2.43 => ubuntu:26.04 + cuda12libs)
+#   anything else -> ninfer-all image, which already carries sm86/sm120a/multi builds
+set -euo pipefail
+
+PORT=""; GPU="0"; ART=""; MODEL_ID_ARG=""; EXTRA=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --port) PORT="$2"; shift 2;;
+    --gpu) GPU="$2"; shift 2;;
+    --artifact) ART="$2"; shift 2;;
+    --model-id|--alias) MODEL_ID_ARG="$2"; shift 2;;
+    *) EXTRA+=("$1"); shift;;
+  esac
+done
+[[ -n "$PORT" && -n "$ART" ]] || { echo "ninfer-server: --port and --artifact are required" >&2; exit 2; }
+# llama-swap pins routes/replicas with a single-device CUDA_VISIBLE_DEVICES; honor it.
+if [[ -n "${CUDA_VISIBLE_DEVICES:-}" && "${CUDA_VISIBLE_DEVICES}" != *,* ]]; then
+  GPU="${CUDA_VISIBLE_DEVICES}"
+fi
+
+HOME_DIR="${HOME:-/home/mpperez3}"
+NAME="ninfer-${PORT}"
+DIR="$(cd "$(dirname "$ART")" && pwd)"; FILE="$(basename "$ART")"
+BASALT_ROOT="${BASALT_ROOT:-$HOME_DIR/llm-tests/basalt-ada}"
+UV_PYTHONS="${BASALT_UV_PYTHONS:-$HOME_DIR/.local/share/uv/python}"
+CACHE_DIR="${HOME_DIR}/.cache/ninfer"
+IMAGE="${NINFER_IMAGE:-ghcr.io/iamwavecut/ninfer-all:cuda13.4}"
+BASALT_IMAGE="${BASALT_IMAGE:-docker.io/library/ubuntu:26.04}"
+PODMAN="${PODMAN:-/usr/bin/podman}"
+mkdir -p "$CACHE_DIR"
+
+# --- GPU without CDI: device nodes + the driver's user-space libraries -------------------
+GPU_ARGS=(--device /dev/nvidiactl)
+[[ -e /dev/nvidia-uvm ]] && GPU_ARGS+=(--device /dev/nvidia-uvm)
+[[ -e "/dev/nvidia${GPU}" ]] && GPU_ARGS+=(--device "/dev/nvidia${GPU}")
+for f in /usr/lib/x86_64-linux-gnu/libnvidia-*.so* /usr/lib/x86_64-linux-gnu/libcuda.so*; do
+  [[ -f "$f" ]] && GPU_ARGS+=(-v "$f:$f:ro")
+done
+
+# --- host paths in the flags, rewritten for the container --------------------------------
+AUX_DIRS=(); AUX_ARGS=(); ARGS=()
+for tok in "${EXTRA[@]+"${EXTRA[@]}"}"; do
+  if [[ "$tok" == /* && -f "$tok" ]]; then
+    abs="$(cd "$(dirname "$tok")" && pwd)/$(basename "$tok")"
+    dir="$(dirname "$abs")"; base="$(basename "$abs")"
+    if [[ "$dir" == "$DIR" ]]; then
+      ARGS+=("/models/${base}")
+    else
+      idx=-1
+      for i in "${!AUX_DIRS[@]}"; do [[ "${AUX_DIRS[$i]}" == "$dir" ]] && idx=$i; done
+      if (( idx < 0 )); then
+        AUX_DIRS+=("$dir"); idx=$((${#AUX_DIRS[@]} - 1))
+        AUX_ARGS+=(-v "$dir:/aux${idx}:ro")
+      fi
+      ARGS+=("/aux${idx}/${base}")
+    fi
+  else
+    ARGS+=("$tok")
+  fi
+done
+
+"$PODMAN" rm -f "$NAME" >/dev/null 2>&1 || true
+
+if [[ "$FILE" == *.basalt ]]; then
+  [[ -x "$BASALT_ROOT/bin/basalt" ]] || { echo "ninfer-server: no basalt binary at $BASALT_ROOT/bin/basalt" >&2; exit 3; }
+  MODEL_ID="${MODEL_ID_ARG:-${NINFER_MODEL_ID:-qwen4}}"
+  PYTHON="${BASALT_PYTHON:-/b/.venv/bin/python}"
+  "$PODMAN" run --rm --name "$NAME" -p "${PORT}:${PORT}" \
+    --ulimit memlock=-1 --ipc=host "${GPU_ARGS[@]}" \
+    -v "${BASALT_ROOT}:/b" -v "${DIR}:/models:ro" "${AUX_ARGS[@]+"${AUX_ARGS[@]}"}" \
+    -v "${UV_PYTHONS}:/home/martin/.local/share/uv/python:ro" \
+    -v "${BASALT_ROOT}/cuda12libs:/cuda12:ro" \
+    -v "${CACHE_DIR}:${CACHE_DIR}" -e "LD_LIBRARY_PATH=/cuda12" \
+    --entrypoint /b/bin/basalt "${BASALT_IMAGE}" serve "/models/${FILE}" \
+    --python "$PYTHON" --host 0.0.0.0 --port "${PORT}" --alias "$MODEL_ID" \
+    "${ARGS[@]+"${ARGS[@]}"}" &
+else
+  MODEL_ID="${MODEL_ID_ARG:-${NINFER_MODEL_ID:-qwen3.8-27b}}"
+  "$PODMAN" run --rm --name "$NAME" -p "${PORT}:8080" \
+    --ulimit memlock=-1 "${GPU_ARGS[@]}" \
+    -v "${DIR}:/models:ro" "${AUX_ARGS[@]+"${AUX_ARGS[@]}"}" \
+    -v "${CACHE_DIR}:/cache" -e "NINFER_MODEL_DIR=/models" \
+    "${IMAGE}" serve "/models/${FILE}" --model-id "$MODEL_ID" --host 0.0.0.0 --port 8080 \
+    "${ARGS[@]+"${ARGS[@]}"}" &
+fi
+
+PID=$!
+cleanup() { "$PODMAN" stop -t 5 "$NAME" >/dev/null 2>&1 || true; kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; }
+trap cleanup TERM INT
+wait "$PID"

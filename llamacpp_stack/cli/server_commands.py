@@ -874,7 +874,10 @@ def build_ninfer_server_command(model, *, port: str) -> list[str]:
         opts = dict(overrides.get("ninfer") or {}) if isinstance(overrides, dict) else {}
     except Exception:
         opts = {}
-    wrapper = os.environ.get("NINFER_SERVER_BIN", "ninfer-server")
+    # `wrapper` selects the container shim (default: the NInfer one). A model backed by a
+    # different containerised engine of the same family — Basalt-Ada, for instance — names
+    # its own wrapper here instead of forking the whole rendering path.
+    wrapper = str(opts.pop("wrapper", "") or "").strip() or os.environ.get("NINFER_SERVER_BIN", "ninfer-server")
     cmd = [wrapper, "--port", str(port), "--artifact", str(model.local_path)]
     gpu = opts.pop("gpu", 0)
     cmd.extend(["--gpu", str(gpu)])
