@@ -4121,7 +4121,12 @@ def render_llamaswap_config(
         if public_base_model_id is not None:
             data["models"][m.model_id]["metadata"] = {"internal_replica_of": public_base_model_id}
         if public_base_model_id is None and m.aliases:
-            data["models"][m.model_id]["aliases"] = m.aliases
+            # llama-swap v280 rechaza un alias que repita el id del modelo ("alias must not
+            # equal its own model ID") y en versiones anteriores era redundante: el id ya
+            # es seleccionable. Se filtra al emitir para no cambiar el catalogo.
+            _own_aliases = [a for a in m.aliases if a != m.model_id]
+            if _own_aliases:
+                data["models"][m.model_id]["aliases"] = _own_aliases
         if m.description:
             data["models"][m.model_id]["description"] = m.description
     

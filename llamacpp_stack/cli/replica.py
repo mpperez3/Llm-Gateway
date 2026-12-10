@@ -1256,7 +1256,11 @@ def render_llamaswap_config(
         if public_base_model_id is not None:
             data["models"][m.model_id]["metadata"] = {"internal_replica_of": public_base_model_id}
         if public_base_model_id is None and m.aliases:
-            data["models"][m.model_id]["aliases"] = m.aliases
+            # llama-swap v280 rechaza un alias que repita el id ("alias must not equal
+            # its own model ID"); en versiones anteriores sobraba: el id ya es seleccionable.
+            _own = [a for a in m.aliases if a != m.model_id]
+            if _own:
+                data["models"][m.model_id]["aliases"] = _own
         if public_base_model_id is None:
             for variant_id, variant_gpus in gpu_route_variants(m, total_gpus):
                 if variant_id in data["models"]:

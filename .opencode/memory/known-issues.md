@@ -1,7 +1,7 @@
 ---
 memory_file: known_issues
 version: 1
-updated: 2026-12-09
+updated: 2026-12-10
 load: on_demand
 scope: repo
 ---
@@ -32,6 +32,7 @@ errores, es un fallo del agente, no del usuario.
 
 | Síntoma | Causa | Qué hacer |
 |---|---|---|
+| llama-swap **v280** no arranca: `model X alias must not equal its own model ID` | v280 valida que `aliases` no repita el id del modelo; 3 entradas legacy del catálogo lo tenían y el render lo copiaba | Filtro al emitir (dos sitios: `_cli_impl.py` y `cli/replica.py`) **y** limpiar el catálogo (`aliases = [a for a in aliases if a != model_id]`). El id ya es seleccionable; el alias sobraba |
 | 502 al cargar un modelo | Crash en load: OOM, ctx excesivo, draft incompatible, mmproj | Buscar `bundle_ref` en el JSON 502 y `*_with_bundle` en `api-requests.log.<fecha>[.partN]`; `llm-server logs --lines 200 --journal` |
 | 500 `failed to start command 'vllm-server ...'` | El `PATH` de llama-swap no incluye `~/.local/bin` | `tr '\0' '\n' < /proc/$(pgrep -f llama-swap)/environ \| grep ^PATH=`; el wrapper debe exportar `bin_dir` |
 | `429 overloaded` | `LLM_SERVER_MAX_CONCURRENT_PER_MODEL` alcanzado | No es un fallo del motor; revisar límite o réplicas |
