@@ -19671,6 +19671,19 @@ def start_ctx_metadata_server(args):
             payload = _apply_model_group_selection(_apply_request_compat(self._read_json_body(), args), args)
             _phase["body"] = time.perf_counter()
             request_id = f"chat_req_{uuid.uuid4().hex}"
+            # Un cliente que deja de leer pero no cierra la conexión bloqueaba el `write` del
+            # hilo para siempre: había una petición abierta 11 h, con el socket en ESTAB y
+            # datos en cola de envío. Con un timeout de socket, ese bloqueo sale por la rama
+            # de `stream_interrupted` (que ya guarda el contenido parcial) en vez de colgarse.
+            try:
+                if bool(payload.get("stream")):
+                    _stream_client_timeout = float(
+                        _env_value("LLM_SERVER_STREAM_CLIENT_TIMEOUT", "HEIMDALL_GATEWAY_STREAM_CLIENT_TIMEOUT", "300") or 300
+                    )
+                    if _stream_client_timeout > 0 and hasattr(self, "connection") and self.connection is not None:
+                        self.connection.settimeout(_stream_client_timeout)
+            except Exception:
+                pass
             log_api_event("openai_chat_request", {"request_id": request_id, "payload": _summarize_api_payload_for_log(payload)})
             _phase["request_log"] = time.perf_counter()
             started_at = time.monotonic()
