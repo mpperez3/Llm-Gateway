@@ -20761,6 +20761,33 @@ def start_ctx_metadata_server(args):
                         return
                 except (BrokenPipeError, ConnectionResetError, requests.RequestException) as exc:
                     log_api_event("openai_chat_stream_interrupted", {"request_id": request_id, "model": model_name, "upstream_model": upstream_model_name, "error": str(exc), "router_state": replica_trace_state_for_base(model_name)})
+                    # Lo que el motor ya había emitido se conserva. Sin esto la captura queda
+                    # con `content: ""` y `finish_reason: ""`, y en el inspector parece que el
+                    # gateway truncó la respuesta cuando en realidad fue el cliente quien cortó.
+                    try:
+                        _partial_bytes = b"".join(_openai_collected) if _openai_collected else b"".join(_stream_dump)
+                        if _partial_bytes:
+                            _partial_state = _chat_completion_state_from_sse_lines(
+                                [ln for ln in _partial_bytes.split(b"\n") if ln.strip()]
+                            )
+                            _pc = str(_partial_state.get("content") or "")
+                            _pr_raw = _partial_state.get("reasoning_len")
+                            _pr_text = str(_pr_raw if _pr_raw is not None else "0").strip()
+                            _pr = int(_pr_text) if _pr_text.isdigit() else 0
+                            if _pc and not stream_visible_content_parts:
+                                stream_visible_content_parts.append(_pc)
+                            if _pr > stream_reasoning_len:
+                                stream_reasoning_len = _pr
+                            stream_finish_reason = "stream_interrupted"
+                            log_api_event("openai_chat_stream_partial_kept", {
+                                "request_id": request_id,
+                                "content_len": len(_pc),
+                                "reasoning_len": _pr,
+                                "from_dedup_buffer": bool(_openai_collected),
+                                "error": str(exc)[:120],
+                            })
+                    except Exception:
+                        pass
                     try:
                         if _stream_dump:
                             _dump_path = f"/tmp/llm-server-stream-dump-{request_id}.log"
