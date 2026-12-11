@@ -346,6 +346,11 @@ def _is_vllm_backend() -> bool:
 DEFAULT_CTX_SIZE = 8192
 REASONING_BUDGET_HALF_CONTEXT = "half_context"
 DEFAULT_REASONING_VISIBLE_RESERVE = 1024
+#: Techo del presupuesto `half_context`. Sobre una ventana de 376k, la mitad son ~188k
+#: tokens de razonamiento: demasiada cuerda para que un bucle muera antes de que el cliente
+#: corte el stream. 0 desactiva el techo.
+DEFAULT_REASONING_BUDGET_MAX_TOKENS = 32768
+_REASONING_CAP_CACHE: tuple[float, int] | None = None
 CHAT_TOOL_CONTINUE_REPAIR_THINKING_BUDGET_TOKENS = 512
 #: Commit point for the streaming repair buffer. Once this many characters of
 #: visible assistant content have streamed, stop second-guessing the answer and
@@ -4625,6 +4630,32 @@ def _effective_llama_server_options(
     return effective
 
 
+def _reasoning_budget_max_tokens() -> int:
+    """Techo de `reasoning_budget: half_context`, leído de `reasoning_budget_max_tokens`.
+
+    Cacheado 30 s: esto se consulta en el camino de cada petición y leer el conf.json entero
+    por request no es gratis. 0 desactiva el techo (vuelve al comportamiento anterior).
+    """
+    global _REASONING_CAP_CACHE
+    now = time.monotonic()
+    if _REASONING_CAP_CACHE is not None and now - _REASONING_CAP_CACHE[0] < 30.0:
+        return _REASONING_CAP_CACHE[1]
+    cap = DEFAULT_REASONING_BUDGET_MAX_TOKENS
+    try:
+        payload = _load_server_config_payload(None)
+        if isinstance(payload, dict):
+            raw = payload.get("reasoning_budget_max_tokens")
+            parsed = _positive_int(raw)
+            if parsed is not None:
+                cap = parsed
+            elif raw is not None and str(raw).strip() in {"0", "off", "none"}:
+                cap = 0
+    except Exception:
+        pass
+    _REASONING_CAP_CACHE = (now, cap)
+    return cap
+
+
 def resolve_request_reasoning_budget(
     payload: dict[str, object],
     model: ManagedModel,
@@ -4665,7 +4696,13 @@ def resolve_request_reasoning_budget(
     context_size = displayed_configured_ctx(model)
     if context_size <= 0:
         return None, "unknown_context"
+    # `half_context` sobre una ventana de 376k son ~188k tokens de razonamiento: cuerda de
+    # sobra para que un bucle tarde una eternidad en morir (los clientes acabaron cortando
+    # el stream). Se acota con `reasoning_budget_max_tokens` del conf, con techo por defecto.
+    budget_cap = _reasoning_budget_max_tokens()
     half_context = max(0, context_size // 2)
+    if budget_cap > 0 and half_context > budget_cap:
+        half_context = budget_cap
 
     # Tiny one-message requests are capability probes used by several
     # clients. They have no room for hidden reasoning; neutralize thinking so

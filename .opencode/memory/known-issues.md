@@ -32,6 +32,7 @@ errores, es un fallo del agente, no del usuario.
 
 | Síntoma | Causa | Qué hacer |
 |---|---|---|
+| Parchear `_cli_impl.py` y que no surta efecto | El paquete re-exporta la implementación dividida: `resolve_request_reasoning_budget`, `render_llamaswap_config`, `_server_supports_or_unknown`, etc. viven también en `cli/*.py`, y esa es la que corre | Comprobar con `f.__code__.co_filename` antes de dar un cambio por hecho; el test tiene que parchear el módulo activo (`llamacpp_stack.cli.server_commands`), no `_cli_impl` |
 | Captura con `content: ""` y `finish_reason: ""` (parece respuesta truncada) | El cliente cerró el stream (`Broken pipe`) y la rama de corte no guardaba lo que el motor ya había emitido | Arreglado: al cortar se parsea el buffer SSE y se conserva el contenido parcial con `finish_reason: "stream_interrupted"` (+ evento `openai_chat_stream_partial_kept`). Reproducible con `tools/stream_cut_client.py` |
 | llama-swap **v280** no arranca: `config cannot use both 'groups' and 'matrix'` | `experimental.multi_instance_groups` añade `groups` y el render añade `matrix`; v280 lo prohíbe | Se descarta `groups` cuando hay `matrix` (en `refresh_multi_instance_groups` y tras cada `data["matrix"] = ...`). El matrix describe los mismos emparejamientos |
 | Rig `sing-gpus-1`: `cudaErrorNoDevice` al arrancar NInfer | `/etc/environment` deja `CUDA_VISIBLE_DEVICES` **vacía**, y una variable vacía oculta todas las tarjetas | El wrapper debe hacer `unset CUDA_VISIBLE_DEVICES` cuando está vacía (no basta con exportarla) |

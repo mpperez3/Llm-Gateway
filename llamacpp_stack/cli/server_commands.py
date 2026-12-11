@@ -11,6 +11,7 @@ from .constants import (
     REASONING_BUDGET_HALF_CONTEXT,
     default_tensor_split,
 )
+_REASONING_CAP_CACHE: tuple[float, int] | None = None
 _CACHE_TYPE_ALIASES = {
     "q8": "q8_0", "8bit": "q8_0", "int8": "q8_0", "q4": "q4_0", "4bit": "q4_0", "int4": "q4_0",
     "fp16": "f16", "float16": "f16", "fp32": "f32", "float32": "f32",
@@ -479,6 +480,38 @@ def resolve_vllm_options(model, vllm_defaults: dict[str, object] | None = None) 
         if ld:
             opts["dtype"] = ld
     return opts
+def _reasoning_budget_max_tokens() -> int:
+    """Techo de `half_context`, de `reasoning_budget_max_tokens` en el conf (cacheado 30 s).
+
+    Sin techo, una ventana de 376k regala ~188k tokens de razonamiento: un modelo que entra en
+    bucle no muere hasta que el cliente corta el stream. 0 desactiva el techo.
+    """
+    global _REASONING_CAP_CACHE
+    import time as _time
+
+    now = _time.monotonic()
+    if _REASONING_CAP_CACHE is not None and now - _REASONING_CAP_CACHE[0] < 30.0:
+        return _REASONING_CAP_CACHE[1]
+    cap = 32768
+    try:
+        cf = _get_cli_file()
+        loader = getattr(cf, "_load_server_config_payload", None) if cf is not None else None
+        payload = loader(None) if loader else {}
+        raw = payload.get("reasoning_budget_max_tokens") if isinstance(payload, dict) else None
+        if raw is not None:
+            text = str(raw).strip().casefold()
+            if text in {"0", "off", "none", "disabled"}:
+                cap = 0
+            else:
+                parsed = _positive_int(raw)
+                if parsed is not None:
+                    cap = parsed
+    except Exception:
+        pass
+    _REASONING_CAP_CACHE = (now, cap)
+    return cap
+
+
 def resolve_request_reasoning_budget(payload: dict[str, object], model, *, server_defaults: dict[str, object] | None = None) -> tuple[int | None, str]:
     try:
         cf = _get_cli_file()
@@ -553,6 +586,12 @@ def resolve_request_reasoning_budget(payload: dict[str, object], model, *, serve
     if ctx <= 0:
         return None, "unknown_context"
     half = max(0, ctx // 2)
+    # Sobre una ventana de 376k, medio contexto son ~188k tokens de razonamiento: si el modelo
+    # entra en bucle, nadie lo corta hasta que el cliente abandona (pasó tres veces). El techo
+    # sale de `reasoning_budget_max_tokens` en el conf; 0 lo desactiva.
+    _cap = _reasoning_budget_max_tokens()
+    if _cap > 0 and half > _cap:
+        half = _cap
     try:
         cf = _get_cli_file()
         fn3 = getattr(cf, "request_looks_like_model_probe", None)
