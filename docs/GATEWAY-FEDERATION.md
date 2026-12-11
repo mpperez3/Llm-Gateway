@@ -64,6 +64,40 @@ mejor no derivar (modo conservador).
 nada hasta medirlo: en `observe` se cuenta cuántas peticiones habrían cruzado el umbral y con qué
 coste estimado.
 
+## Configuración (`conf.json`)
+
+```json
+"federation": {
+  "mode": "observe",
+  "high_water_requests": 2,
+  "low_water_requests": 1,
+  "max_prompt_tokens_to_spill": 16000,
+  "local_prefill_tps": 4500.0,
+  "avg_service_s": 30.0,
+  "groups": [{
+    "id": "qwen4-tier",
+    "models": ["Qwen4-35B-A3B-Basalt", "Qwen4-35B-A3B-UD-IQ4_XS"],
+    "slots": 1,
+    "prefer": ["ada41", "rig"],
+    "peers": [
+      {"name": "ada41", "url": "http://192.168.110.41:11436",
+       "context_length": 376832, "models": ["Qwen4-35B-A3B-Basalt"]},
+      {"name": "rig", "url": "http://192.168.110.50:11436",
+       "context_length": 263168, "models": ["Qwen4-35B-A3B-UD-IQ4_XS"]}
+    ]
+  }]
+}
+```
+
+Implementado en `llamacpp_stack/cli/federation.py` y enganchado en
+`_handle_openai_chat_completions` (registra `spill_would_route` en modo `observe`; no mueve
+tráfico). Probado: tres peticiones simultáneas producen el evento con `would_route_to`,
+`local_wait_s` y `spill_cost_s`.
+
+**El rig no es alcanzable hoy como peer**: su guard escucha en `127.0.0.1:11436`, no en la LAN.
+Para usarlo hay que exponerlo (y `:11436` no tiene auth) o, mejor, un túnel SSH local →
+`rig:11436` y apuntar `url` al túnel.
+
 ## Anti-patrones
 
 - Round-robin entre nodos: rompe la caché y multiplica el prefill.

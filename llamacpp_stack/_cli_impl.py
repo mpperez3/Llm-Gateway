@@ -19676,6 +19676,26 @@ def start_ctx_metadata_server(args):
             started_at = time.monotonic()
             catalog = load_catalog(catalog_path)
             model_name = resolve_catalog_model_name(str(payload.get("model") or "").strip(), catalog)
+            # Federación: en `observe` sólo se decide y se registra; no se mueve tráfico.
+            # Barato por diseño: config y sondeo de peers cacheados, y si el modelo no está en
+            # ningún grupo ni se evalúa.
+            try:
+                from .cli import federation as _fed
+
+                _fed_cfg = _fed.load_config(args)
+                if _fed_cfg.get("mode") not in (None, "off"):
+                    with REPLICA_ROUTER_STATE.lock:
+                        _inflight = int(REPLICA_ROUTER_STATE.base_in_flight.get(model_name, 0))
+                        for _rid, _rec in REPLICA_ROUTER_STATE.records.items():
+                            if str(_rid) == model_name or str(_rid).startswith(model_name + "__"):
+                                _inflight += int(_rec.in_flight)
+                    _dec = _fed.evaluate_request(
+                        _fed_cfg, model_name, payload, local_inflight=_inflight
+                    )
+                    if _dec is not None and _dec.peer:
+                        log_api_event("spill_would_route", {**_dec.as_event(), "model": model_name})
+            except Exception:
+                pass
             _maint_target = _maintenance_target_model(catalog)
             if _maint_target:
                 model_name = _maint_target
