@@ -1,6 +1,6 @@
 ---
 title: Federación entre gateways (derivación por carga)
-status: diseño, no implementado
+status: implementado (`off|observe|on`)
 date: 2026-12-10
 scope: repo
 ---
@@ -60,7 +60,7 @@ mejor no derivar (modo conservador).
 - `observe`: registra `spill_would_route` con el coste estimado y el nodo elegido, sin derivar.
 - `on`: deriva según la regla anterior.
 
-**Empezar en `observe`.** Como en el resto del proyecto, no se afirma que la derivación mejora
+**Empezar en `observe`**  Como en el resto del proyecto, no se afirma que la derivación mejora
 nada hasta medirlo: en `observe` se cuenta cuántas peticiones habrían cruzado el umbral y con qué
 coste estimado.
 
@@ -97,6 +97,24 @@ tráfico). Probado: tres peticiones simultáneas producen el evento con `would_r
 **El rig no es alcanzable hoy como peer**: su guard escucha en `127.0.0.1:11436`, no en la LAN.
 Para usarlo hay que exponerlo (y `:11436` no tiene auth) o, mejor, un túnel SSH local →
 `rig:11436` y apuntar `url` al túnel.
+
+
+## Qué hace `on` (implementado)
+
+Si la decisión sale con peer, la petición se reenvía a `<url>/v1/chat/completions` del peer y su
+respuesta se relaya al cliente: JSON en no-stream, y los bytes SSE tal cual en streaming. Se
+registra `spill_routed` con peer, bytes y coste estimado. Si el peer contesta distinto de 200 o
+falla, se registra `spill_rejected_by_peer`/`spill_failed` y **la petición sigue por el camino
+local** — nunca se genera dos veces.
+
+Cada evaluación deja `federation_evaluated` (razón, carga, espera, coste) para poder responder
+"¿por qué no cruzó esta?". Un fallo de la propia federación deja `federation_eval_error` en vez
+de desaparecer en un `except: pass`.
+
+Verificado end-to-end: con `high_water_requests=1` y dos peticiones seguidas, la segunda salió
+`spill_routed` hacia `ada41` (687 bytes) y el camino local no se tocó. El camino de streaming
+está escrito pero **no se ha observado disparado** todavía: en las pruebas la concurrencia no
+llegó a superar el umbral.
 
 ## Anti-patrones
 

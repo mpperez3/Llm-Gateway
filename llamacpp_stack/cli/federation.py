@@ -221,6 +221,31 @@ def decide(
     return d
 
 
+def peer_url(group: dict[str, Any], name: str) -> str:
+    for p in group.get("peers") or []:
+        if isinstance(p, dict) and p.get("name") == name:
+            return str(p.get("url") or "")
+    return ""
+
+
+def forward_chat(peer_url_base: str, payload: dict[str, Any], *, timeout: tuple[float, float] = (10.0, 600.0)):
+    """POST al peer, en streaming si la petición lo es. Devuelve la respuesta de `requests`.
+
+    Sin reintentos a propósito: si el peer falla, el llamador cae al camino local, que es el
+    comportamiento correcto — reintentar aquí duplicaría la generación.
+    """
+    import requests
+
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return requests.post(
+        f"{peer_url_base.rstrip('/')}/v1/chat/completions",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        stream=bool(payload.get("stream")),
+        timeout=timeout,
+    )
+
+
 def evaluate_request(
     cfg: dict[str, Any],
     model_name: str,

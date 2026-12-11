@@ -19742,10 +19742,97 @@ def start_ctx_metadata_server(args):
                     _dec = _fed.evaluate_request(
                         _fed_cfg, model_name, payload, local_inflight=_inflight
                     )
+                    if _dec is not None:
+                        # Volumen bajo (solo modelos declarados en un grupo) y es la única forma
+                        # de saber por qué una petición no cruzó el umbral.
+                        log_api_event("federation_evaluated", {
+                            **_dec.as_event(), "model": model_name, "mode": _fed_cfg.get("mode"),
+                            "load": _inflight})
                     if _dec is not None and _dec.peer:
                         log_api_event("spill_would_route", {**_dec.as_event(), "model": model_name})
-            except Exception:
-                pass
+                    # Modo `on`: aquí es donde la petición se va al peer de verdad.
+                    if (
+                        _dec is not None
+                        and _dec.peer
+                        and str(_fed_cfg.get("mode")) == "on"
+                        and _fed.forward_chat is not None
+                    ):
+                        _peer_base = _fed.peer_url(_fed.group_for_model(_fed_cfg, model_name) or {}, _dec.peer)
+                        if _peer_base:
+                            _spilled = False
+                            try:
+                                _presp = _fed.forward_chat(_peer_base, payload)
+                                if _presp.status_code == 200:
+                                    if bool(payload.get("stream")):
+                                        self.send_response(200)
+                                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                                        self.send_header("Cache-Control", "no-cache")
+                                        self.end_headers()
+                                        _spill_bytes = 0
+                                        for _chunk in _presp.iter_content(chunk_size=None):
+                                            if not _chunk:
+                                                continue
+                                            self.wfile.write(_chunk)
+                                            _spill_bytes += len(_chunk)
+                                        self.wfile.flush()
+                                    else:
+                                        _pbody = _presp.content
+                                        self.send_response(200)
+                                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                                        self.send_header("Content-Length", str(len(_pbody)))
+                                        self.end_headers()
+                                        self.wfile.write(_pbody)
+                                        _spill_bytes = len(_pbody)
+                                    _spilled = True
+                                    log_api_event("spill_routed", {
+                                        "request_id": request_id, "model": model_name,
+                                        "peer": _dec.peer, "stream": bool(payload.get("stream")),
+                                        "bytes": _spill_bytes,
+                                        "local_wait_s": round(_dec.local_wait_s, 1),
+                                        "spill_cost_s": round(_dec.spill_cost_s, 2),
+                                    })
+                                else:
+                                    log_api_event("spill_rejected_by_peer", {
+                                        "request_id": request_id, "model": model_name,
+                                        "peer": _dec.peer, "status": _presp.status_code,
+                                    })
+                            except Exception as _spill_exc:
+                                log_api_event("spill_failed", {
+                                    "request_id": request_id, "model": model_name,
+                                    "peer": _dec.peer, "error": str(_spill_exc)[:160],
+                                })
+                            finally:
+                                try:
+                                    _presp.close()  # type: ignore[possibly-undefined]
+                                except Exception:
+                                    pass
+                            if _spilled:
+                                # El peer ya sirvió la respuesta: no se toca el camino local.
+                                # Estas dos piezas se definen más abajo en el flujo normal, así
+                                # que aquí se consultan con locals(): un NameError caería en el
+                                # except de arriba y la petición se generaría dos veces.
+                                _umn = locals().get("upstream_model_name")
+                                if _umn:
+                                    try:
+                                        REPLICA_ROUTER_STATE.request_finished(str(_umn), ok=True)
+                                    except Exception:
+                                        pass
+                                _finish = locals().get("_finish_openai_chat_request")
+                                if callable(_finish):
+                                    try:
+                                        _finish()
+                                    except Exception:
+                                        pass
+                                return
+            except Exception as _fed_exc:
+                # Un error aquí no debe tumbar la petición (sigue por el camino local), pero
+                # tampoco puede ser invisible: antes se lo tragaba un `pass` y la federación
+                # parecía muerta sin dejar rastro.
+                try:
+                    log_api_event("federation_eval_error", {
+                        "request_id": request_id, "model": model_name, "error": str(_fed_exc)[:200]})
+                except Exception:
+                    pass
             _maint_target = _maintenance_target_model(catalog)
             if _maint_target:
                 model_name = _maint_target
