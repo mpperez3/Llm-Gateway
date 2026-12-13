@@ -3,6 +3,21 @@
 Same method every row: engine `timings`, cold cache forced with a per-request nonce, 3
 repetitions, medians with ranges, ~80k-token prompt unless stated.
 
+## Hardware requirement: Ada or Blackwell, never Ampere
+
+The Qwen4 expert path is FP8 MMA (`fp8_tma`, `model_qwen4exp_hc_fp8_mix`) and `ptxas` refuses it
+below sm_89: `Feature 'mma with FP8 floating point type' requires .target sm_89 or higher`. The
+project's `cmake/target_arch.cmake` says the same structurally — it accepts only `89|120|121` and
+`FATAL_ERROR`s on anything else — so a 3090 (sm_86) can neither run nor build Basalt, whatever
+flags you pass. Check before promising the engine on a host:
+
+```bash
+cuobjdump --list-elf bin/basalt | grep -oE 'sm_[0-9]+' | sort -u   # one sm_89 = Ada only
+```
+
+A single `sm_89` line means every card in the fleet must be Ada or newer; there is no fallback
+expert path to switch on.
+
 ## Current production config (the baseline to beat)
 
 GSQ-RCO IQ3_XXS pack (3.25 bpw per tensor, 13.3 GiB of weights), `--max-context 393216`,

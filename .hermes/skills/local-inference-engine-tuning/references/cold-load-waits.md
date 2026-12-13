@@ -18,9 +18,12 @@ poll the model's health endpoint on a short interval until it is ready, then ser
 (return "do not reject", not a retry of the whole handler). Bound the wait with a configured
 value and log `model_load_waited` with the elapsed seconds so it is visible.
 
-Sizing the bound: a cold load through the supervisor is **19–43 s** including container start,
-weight placement and CUDA init. A 30 s bound is too short; 60 s is comfortable. Do not size it
-from the engine's "loaded in 11.5 s" line — that measures placement only.
+Sizing the bound: **measure it, never copy a default.** A cold load through the supervisor is
+19–43 s on a fast NVMe pack, but the same code on a slower read took **72 s** end to end (13.6 GiB
+at ~200 MiB/s) — the 60 s default expired mid-load and clients still got 503, which they report as
+"the service was unreachable". Compute it as `weights_GiB / measured_load_rate + init` and leave
+2–3x margin (240 s costs nothing: it only applies while a load is genuinely in flight). Do not size
+it from the engine's "loaded in 11.5 s" line — that measures placement only.
 
 If the poll is cached (probe results usually are, a few seconds of TTL), drop the cache entry
 for that target before each poll or every iteration re-reads the stale answer and the loop can

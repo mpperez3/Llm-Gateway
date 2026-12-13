@@ -52,6 +52,7 @@ Also state what a replica does *not* buy: it serves **different** conversations 
 - **Published `__gpuN` variants + replicas + idle_gpu_warmer make llama-swap swap the whole model between requests.** llama-swap keeps one model resident per recipe, so every route flip (`__gpu0` -> `__replica_0` -> base) stops the ninfer process and reloads all 13 GiB. Signature: TTFT 12-27 s on a prompt that prefills in <1 s, plus `server stopped` / `loading weights | 13.3 GiB` in the router log after nearly every request. Fix for single-model serving: `replicas.enabled=false` with `max: 0` and `experimental.idle_gpu_warmer.enabled=false` in conf.json, then prove it with 5 back-to-back requests and `grep -c 'server stopped' router.log` == 0.
 - Disabling replicas per model with `server_overrides.replicas = 0` (an int) is silently ignored: `get_model_replica_config` only reads a dict there, so the global block wins and replicas stay on. Set `replicas.enabled=false` in conf.json instead.
 - `idle_gpu_warmer` warms `__gpuN` route variants, which are separate llama-swap models. That is the churn generator: it keeps loading 13 GiB copies of the same model and evicting the one your request is using.
+- **A route variant of model B landing on model A's card stops A, and that reload is the outage.** With `__gpuN` and `__replica_N` published for every eligible model, both big models end up with a route on both cards; 14–15 GiB + 13–14 GiB does not fit 24 GiB, so a request for B makes llama-swap stop A and cold-load B: `matrix: model=B set=pair_…` → `[server] stopped` → `loading weights | 13.x GiB` for 72 s. During that window every client of *both* models gets `model_load_blocked_by_concurrent_load` → 503, which they report as "the service was unreachable". Fix it by not publishing B's variants on A's card (replicas off on multi-model hosts), not by raising timeouts — and keep `LLM_SERVER_LOAD_WAIT_S` above the measured cold load as the net.
 - Never judge speed from llama-swap or vLLM log throughput lines — they are 10 s window averages including idle time. Measure by streaming (TTFT + wall clock); see the `llm-server-remote-rig-setup` skill and its `scripts/bench_api.py`.
 
 ## Long-context routing (prompts above ~120k tokens)
@@ -85,7 +86,7 @@ See `references/routing-diagnostics.md`.
 - The ninfer-server wrapper must use `--device 0` (not the physical GPU ID) because `CUDA_VISIBLE_DEVICES` already restricts to one GPU. Passing the physical ID causes "invalid CUDA device id".
 - Catalog `server_overrides` keys map 1:1 to CLI flags for the backend. Keys not supported by the built binary (e.g. `gdn_state_fp16`, `derive_session_keys`, `auto_long_anchors`, `vision_residency`, `replicas`, `kv_device_tokens` combined with `kv_capacity`) cause `unknown argument` errors and the route fails to start. Remove unsupported keys from the catalog entry for the target build.
 - `kv-dtype` must match GPU compute capability: `rk4v4`/`rk4v4-e8` require CC 8.9+ (RTX 4090). On RTX 3090 (CC 8.6) use `int8` or `fp8`.
-- `k8v4` requires SM120 (Blackwell). On Ampere use `int8`.
+- KV dtype availability is **per build, not only per compute capability**: one build rejects `k8v4` on Ampere while another accepts it — measured on a 3090 (sm_86) at `--max-context 263168` with `k8v4`, 22.9 GiB resident and a 202,988-token prompt answered. Read `--kv-dtype` in *that* binary's `serve --help` and prove it with a load; do not infer from CC alone. With 19.3 GiB of weights on a 24 GiB card, bf16 KV cannot reach 263k at all, so the dtype is what makes the window possible.
 - `--kv-capacity` and `--kv-device-tokens` cannot be combined.
 - `--no-cuda-graph` is a workaround, not a default: on CUDA 13.0 legacy builds `preparing CUDA graphs` can fail at startup, but leaving it set costs ~15% decode (82.8 vs 95.1 tok/s). Remove it as soon as the build starts cleanly.
 - The manager-start wrapper must pass `--server-config` explicitly, otherwise `_args_server_config_path` returns None and falls back to a heimdall path.
@@ -94,6 +95,24 @@ See `references/routing-diagnostics.md`.
 - `get_loaded_model_ids()` does not work with llama-swap v199 (status is None for replicas). Do not rely on it for loaded checks.
 - `build_llama_server_command` is reassigned at module load from `server_commands` (line ~26114, wrapped in try/except). If the import fails silently, the `_cli_impl` fallback is used, which does NOT check for ninfer backend. Verify with `cli.build_llama_server_command.__module__`.
 - `_normalize_model_backend` must handle `.ninfer` extension; otherwise ninfer models are rendered as `llama-server` with `--ninfer` flag.
+
+## Cross-host spill (federating two gateways)
+
+- The rule that makes spill safe with prefix caching: spill only when
+  `wait_local + service_local > spill_cost + service_peer`, with `spill_cost ≈ prompt_tokens /peer_prefill_tps` (cold). It self-limits to short prompts — a 200k prompt is ~50 s of cold prefill on
+a 4–5k t/s peer and never crosses the threshold, an 8k one is ~2 s — so the requests that spill are
+exactly the ones with no cache to lose. Any rule that ignores the cold prefill will shred the cache
+and make latency worse.
+- Measure load as `max(router in_flight, arrivals inside the last avg-service window)`: `in_flight`
+is incremented *after* the decision point, so in a burst every request reads zero and nothing ever
+spills.
+- The peer's window is a hard filter (`prompt + max_tokens <= peer.ctx`). Deriving into a smaller
+window is a 400 dressed as load balancing.
+- Cross-quant or cross-engine spill changes the answer. Declare an equivalence group per model,
+  list each peer's `models`, and never treat the group as a flat pool.
+- Ship it in three modes: `off`, `observe` (log `spill_would_route` with cost and chosen peer, move
+  nothing), then `on`. In `on`, a peer error must fall through to the local path and log
+  `spill_failed` — never retry the peer, that duplicates the generation behind the user's back.
 
 ## Related design notes
 - Cache warming (idle replica prefill): `references/cache-warming-design.md`.
