@@ -11,6 +11,7 @@ import json
 
 import pytest
 
+import llamacpp_stack._cli_impl as _impl
 from llamacpp_stack._cli_impl import _rewrite_engine_compat_body
 
 
@@ -26,7 +27,9 @@ def test_medium_is_remapped_for_qwen4() -> None:
     assert out["messages"][0]["content"] == "hi"
 
 
-def test_supported_efforts_are_left_alone() -> None:
+def test_supported_efforts_are_left_alone(monkeypatch) -> None:
+    # Techo de pensamiento a 0: aquí se mide sólo que NO se toque el effort.
+    monkeypatch.setattr(_impl, "_thinking_budget_cap_tokens", lambda: 0)
     for effort in ("high", "xhigh", "low", "off"):
         raw = body(reasoning={"effort": effort})
         assert _rewrite_engine_compat_body(raw) == raw
@@ -43,9 +46,25 @@ def test_non_json_and_empty_bodies_pass_through() -> None:
     assert _rewrite_engine_compat_body(None) is None
 
 
-def test_missing_reasoning_is_a_no_op() -> None:
+def test_missing_reasoning_is_a_no_op(monkeypatch) -> None:
+    monkeypatch.setattr(_impl, "_thinking_budget_cap_tokens", lambda: 0)
     raw = body()
     assert _rewrite_engine_compat_body(raw) == raw
+
+
+def test_zero_thinking_budget_is_replaced_by_the_cap(monkeypatch) -> None:
+    """0 significa "sin límite" para el motor; es la cuerda donde el modelo se pierde."""
+    monkeypatch.setattr(_impl, "_thinking_budget_cap_tokens", lambda: 4096)
+    out = json.loads(_rewrite_engine_compat_body(body(thinking_budget_tokens=0)))
+    assert out["thinking_budget_tokens"] == 4096
+
+
+def test_explicit_client_budget_is_respected(monkeypatch) -> None:
+    monkeypatch.setattr(_impl, "_thinking_budget_cap_tokens", lambda: 4096)
+    out = json.loads(_rewrite_engine_compat_body(body(thinking_budget_tokens=2048)))
+    assert out["thinking_budget_tokens"] == 2048
+    out2 = json.loads(_rewrite_engine_compat_body(body(reasoning_budget_tokens=1024)))
+    assert out2.get("thinking_budget_tokens") in (None, 1024)
 
 
 def test_responses_payload_shape_is_handled() -> None:

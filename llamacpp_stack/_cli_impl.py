@@ -351,6 +351,35 @@ DEFAULT_REASONING_VISIBLE_RESERVE = 1024
 #: corte el stream. 0 desactiva el techo.
 DEFAULT_REASONING_BUDGET_MAX_TOKENS = 32768
 _REASONING_CAP_CACHE: tuple[float, int] | None = None
+#: Techo de pensamiento cuando el cliente pide 0 (= "sin presupuesto"). Con `answer-room auto`
+#: y 393k de ventana, "sin límite" son ~196k tokens de razonamiento: la cuerda donde el modelo
+#: se pierde repitiendo hasta que el cliente corta.
+DEFAULT_THINKING_BUDGET_CAP_TOKENS = 8192
+_THINKING_CAP_CACHE: tuple[float, int] | None = None
+
+
+def _thinking_budget_cap_tokens() -> int:
+    """Techo de pensamiento impuesto a quien pide 0, de `thinking_budget_max_tokens` (30 s)."""
+    global _THINKING_CAP_CACHE
+    now = time.monotonic()
+    if _THINKING_CAP_CACHE is not None and now - _THINKING_CAP_CACHE[0] < 30.0:
+        return _THINKING_CAP_CACHE[1]
+    cap = DEFAULT_THINKING_BUDGET_CAP_TOKENS
+    try:
+        payload = _load_server_config_payload(None)
+        raw = payload.get("thinking_budget_max_tokens") if isinstance(payload, dict) else None
+        if raw is not None:
+            text = str(raw).strip().casefold()
+            if text in {"0", "off", "none", "disabled"}:
+                cap = 0
+            else:
+                parsed = _positive_int(raw)
+                if parsed is not None:
+                    cap = parsed
+    except Exception:
+        pass
+    _THINKING_CAP_CACHE = (now, cap)
+    return cap
 CHAT_TOOL_CONTINUE_REPAIR_THINKING_BUDGET_TOKENS = 512
 #: Commit point for the streaming repair buffer. Once this many characters of
 #: visible assistant content have streamed, stop second-guessing the answer and
@@ -16946,6 +16975,20 @@ def _apply_request_compat(payload, args=None):
         if "qwen4" not in str(payload.get("model") or "").lower():
             return payload
         changed = False
+        # Un presupuesto 0 significa "sin límite" para el motor; se sustituye por el techo.
+        _tb_cap = _thinking_budget_cap_tokens()
+        if _tb_cap > 0 and payload.get("reasoning_budget_tokens") is None:
+            _tb_raw = payload.get("thinking_budget_tokens")
+            _tb_val = 0
+            if isinstance(_tb_raw, (int, float)):
+                _tb_val = int(_tb_raw)
+            elif isinstance(_tb_raw, str) and _tb_raw.strip().lstrip("-").isdigit():
+                _tb_val = int(_tb_raw.strip())
+            if _tb_val <= 0:
+                payload = dict(payload)
+                payload["thinking_budget_tokens"] = _tb_cap
+                changed = True
+                log_api_event("thinking_budget_capped", {"model": payload.get("model"), "cap": _tb_cap, "asked": _tb_raw, "entry": "gateway"})
         reasoning = payload.get("reasoning")
         if isinstance(reasoning, dict) and str(reasoning.get("effort") or "").strip().lower() == "medium":
             payload = dict(payload)
@@ -17346,6 +17389,21 @@ def _rewrite_engine_compat_body(body):
         if "qwen4" not in str(payload.get("model") or "").lower():
             return body
         changed = False
+        # Un presupuesto 0 significa "sin límite" para el motor: con `answer-room auto` sobre
+        # una ventana de 393k son ~196k tokens de razonamiento, y ahí es donde el modelo se
+        # pierde repitiendo hasta que el cliente corta. Se impone un techo explícito.
+        _tb_cap = _thinking_budget_cap_tokens()
+        if _tb_cap > 0 and payload.get("reasoning_budget_tokens") is None:
+            _tb_raw = payload.get("thinking_budget_tokens")
+            _tb_val = 0
+            if isinstance(_tb_raw, (int, float)):
+                _tb_val = int(_tb_raw)
+            elif isinstance(_tb_raw, str) and _tb_raw.strip().lstrip("-").isdigit():
+                _tb_val = int(_tb_raw.strip())
+            if _tb_val <= 0:
+                payload["thinking_budget_tokens"] = _tb_cap
+                changed = True
+                log_api_event("thinking_budget_capped", {"model": payload.get("model"), "cap": _tb_cap, "asked": _tb_raw, "entry": "guard"})
         reasoning = payload.get("reasoning")
         if isinstance(reasoning, dict) and str(reasoning.get("effort") or "").strip().lower() == "medium":
             payload["reasoning"] = dict(reasoning, effort="high")
