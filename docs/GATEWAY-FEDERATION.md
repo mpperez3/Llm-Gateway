@@ -134,6 +134,19 @@ que pide el cliente) dejaba pasar Basalt a un nodo con otra cuantización y otro
 Verificado: dos peticiones concurrentes de `UD-IQ4_XS` → `spill_routed peer=rig` (838 y 813 bytes,
 ~50 s por la carga en frío del rig).
 
+
+## Fallo a mitad de un spill (2026-12-13)
+
+Un peer que muere **después** de enviar cabeceras no puede caer al camino local: ya hay una
+respuesta de 200 en vuelo y una segunda escritura en la misma conexión deja al cliente con un
+stream cerrado limpiamente y **sin `finish_reason`** — exactamente el síntoma que reporta un
+cliente como "Response truncated". Ahora, si el relay falla tras empezar, se emite un evento de
+error SSE y `data: [DONE]`, y la petición no se reintenta en local.
+
+Los streams derivados **no pasan por `openai_chat_total`**, así que no aparecían en el recuento
+de cierres: por eso el síntoma no se veía en el log. Se registran como `spill_routed` (con bytes)
+o `spill_failed` (ahora con `after_start`).
+
 ## Anti-patrones
 
 - Round-robin entre nodos: rompe la caché y multiplica el prefill.

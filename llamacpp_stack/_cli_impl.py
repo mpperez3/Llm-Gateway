@@ -19818,6 +19818,10 @@ def start_ctx_metadata_server(args):
                         _peer_base = _fed.peer_url(_fed.group_for_model(_fed_cfg, model_name) or {}, _dec.peer)
                         if _peer_base:
                             _spilled = False
+                            # Una vez enviadas las cabeceras al cliente ya no se puede "caer al
+                            # camino local": seria escribir una segunda respuesta en la misma
+                            # conexion y el cliente veria el stream cortado sin finish_reason.
+                            _spill_started = False
                             try:
                                 _presp = _fed.forward_chat(_peer_base, payload)
                                 if _presp.status_code == 200:
@@ -19826,6 +19830,7 @@ def start_ctx_metadata_server(args):
                                         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                                         self.send_header("Cache-Control", "no-cache")
                                         self.end_headers()
+                                        _spill_started = True
                                         _spill_bytes = 0
                                         for _chunk in _presp.iter_content(chunk_size=None):
                                             if not _chunk:
@@ -19858,14 +19863,28 @@ def start_ctx_metadata_server(args):
                                 log_api_event("spill_failed", {
                                     "request_id": request_id, "model": model_name,
                                     "peer": _dec.peer, "error": str(_spill_exc)[:160],
+                                    "after_start": _spill_started,
                                 })
+                                if _spill_started:
+                                    # Cerrar el stream como se debe: el cliente recibe [DONE] y
+                                    # un evento de error, en vez de un corte silencioso.
+                                    try:
+                                        _err = json.dumps({"error": {
+                                            "type": "server_error",
+                                            "message": f"spill to {_dec.peer} failed mid-stream: {str(_spill_exc)[:120]}",
+                                        }}, ensure_ascii=False)
+                                        self.wfile.write(("data: " + _err + "\n\n").encode("utf-8"))
+                                        self.wfile.write(b"data: [DONE]\n\n")
+                                        self.wfile.flush()
+                                    except Exception:
+                                        pass
                             finally:
                                 try:
                                     _presp.close()  # type: ignore[possibly-undefined]
                                 except Exception:
                                     pass
-                            if _spilled:
-                                # El peer ya sirvió la respuesta: no se toca el camino local.
+                            if _spilled or _spill_started:
+                                # El peer ya había empezado a responder: el camino local no se toca.
                                 # Estas dos piezas se definen más abajo en el flujo normal, así
                                 # que aquí se consultan con locals(): un NameError caería en el
                                 # except de arriba y la petición se generaría dos veces.
