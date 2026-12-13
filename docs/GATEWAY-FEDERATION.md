@@ -147,6 +147,19 @@ Los streams derivados **no pasan por `openai_chat_total`**, así que no aparecí
 de cierres: por eso el síntoma no se veía en el log. Se registran como `spill_routed` (con bytes)
 o `spill_failed` (ahora con `after_start`).
 
+
+## Por qué no derivaba con carga real (2026-12-13)
+
+`max_prompt_tokens_to_spill` valía **16.000** y el tráfico real de agentes lleva 15-18k tokens de
+prompt por turno: **945 de 1.483** decisiones morían en `prompt_too_long_to_repfill` sin llegar a
+mirar la cola local (que esperaba 60-240 s). El tope fijo no protegía de nada — el límite real es
+el contexto del peer, que ya se comprueba peer a peer.
+
+Ahora `max_prompt_tokens_to_spill: 0` (sin tope) y el coste de derivar es honesto:
+`prompt_tokens / peer_prefill_tps + peer_switch_penalty_s` (3.400 t/s y 15 s por defecto) frente a
+la espera local estimada. Verificado con 3 peticiones concurrentes de 18k tokens: las 3 salieron
+`spill_routed peer=rig` (coste 19,4 s frente a 120-180 s de espera local).
+
 ## Anti-patrones
 
 - Round-robin entre nodos: rompe la caché y multiplica el prefill.

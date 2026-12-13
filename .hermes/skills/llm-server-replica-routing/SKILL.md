@@ -111,8 +111,25 @@ window is a 400 dressed as load balancing.
 - Cross-quant or cross-engine spill changes the answer. Declare an equivalence group per model,
   list each peer's `models`, and never treat the group as a flat pool.
 - Ship it in three modes: `off`, `observe` (log `spill_would_route` with cost and chosen peer, move
-  nothing), then `on`. In `on`, a peer error must fall through to the local path and log
-  `spill_failed` — never retry the peer, that duplicates the generation behind the user's back.
+  nothing), then `on`. In `on`, never retry the peer, that duplicates the generation behind the
+  user's back.
+- **Fall through to local only while nothing has been written to the client.** Once the relay has
+  sent its 200 and the first event, a peer failure cannot "fall back": the local path would try to
+  write a second response on the same connection, the connection closes, and the client reports a
+  clean cut with no `finish_reason` ("response truncated", "stream ended without finish_reason").
+  After the first byte, end the stream yourself: an SSE `error` event plus `data: [DONE]`, and log
+  `spill_failed` with an `after_start` flag so the two cases are distinguishable later.
+- **Eligibility is decided on the model the client asked for**, not on what the peer publishes.
+  Comparing the peer's declared `models` against its own `/v1/models` passes any peer that serves
+  anything, so a request for one pack lands on a node with another quantisation and another engine.
+  Guard with `if declared_models and requested_model not in declared_models: skip`.
+- A peer that answers 503 on load (host RAM exhausted, `RAM ran out loading`) is worse than no peer:
+  every request pays a probe plus its fallback. Take it out of `prefer` while it stays declared, and
+  say why — the same 503 repeated dozens of times a day is the signature.
+- A peer whose router binds `127.0.0.1` (no auth) is still usable: a user unit running
+  `ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:<port>:127.0.0.1:<port> <user>@<host>` with
+  `Restart=always` makes it a normal HTTP peer. Verify with `curl -m 5 -o /dev/null -w %{http_code}`
+  through the tunnel before declaring the peer configured.
 
 ## Related design notes
 - Cache warming (idle replica prefill): `references/cache-warming-design.md`.

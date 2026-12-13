@@ -78,6 +78,13 @@ for m in sorted(c): print(m, c[m])
 PY
 ```
 
+**El censo de cierres no incluye los streams derivados.** Contar `openai_chat_total` con
+`finish_reason` vacío puede dar cero y parecer la prueba de que todo cerró bien: los streams que
+salieron a un peer **no escriben ese evento** (solo `spill_routed` con sus bytes, o `spill_failed`).
+Antes de concluir que el cliente se equivoca, cruza `spill_routed` (`stream: true`) y
+`spill_failed` de la ventana. Un peer que muere a mitad deja al cliente con un corte limpio y sin
+`finish_reason`, que es justo el síntoma que se está investigando.
+
 ## 5. ¿Se paró el motor y recargó en frío?
 
 La causa más frecuente de "unreachable" con el proceso vivo es una **recarga en frío** de

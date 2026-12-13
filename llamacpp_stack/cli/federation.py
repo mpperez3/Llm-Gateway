@@ -178,13 +178,19 @@ def decide(
         return d
 
     needed = int(prompt_tokens) + int(max_tokens or 0)
-    spill_limit = int(cfg.get("max_prompt_tokens_to_spill", 16000) or 16000)
-    prefill_tps = float(cfg.get("local_prefill_tps", 4500.0) or 4500.0)
+    # 0 = sin tope: el límite real es el contexto del peer (se comprueba abajo, por peer).
+    # Un tope fijo de tokens rechazaba el tráfico real de agentes (15-18k de prompt por turno)
+    # mientras la cola local esperaba minutos — 945 de 1.483 decisiones morían aquí.
+    spill_limit = int(cfg.get("max_prompt_tokens_to_spill", 0) or 0)
+    prefill_tps = float(cfg.get("peer_prefill_tps", 0) or 0) or float(
+        cfg.get("local_prefill_tps", 4500.0) or 4500.0)
+    # Cambiar de nodo no es gratis: si el peer tiene el modelo frío se come la carga entera.
+    switch_penalty = float(cfg.get("peer_switch_penalty_s", 15.0) or 0.0)
     avg_service = float(cfg.get("avg_service_s", 30.0) or 30.0)
     slots = max(1, int(group.get("slots", 1) or 1))
     d.local_wait_s = max(0.0, (local_inflight - slots + 1)) * avg_service
 
-    if prompt_tokens > spill_limit:
+    if spill_limit > 0 and prompt_tokens > spill_limit:
         d.reason = "prompt_too_long_to_repfill"
         return d
 
@@ -211,7 +217,7 @@ def decide(
         if models and info.get("models") and not set(models) & set(info["models"]):
             continue
         d.eligible_peers.append(name)
-        cost = prompt_tokens / prefill_tps if prefill_tps else float("inf")
+        cost = (prompt_tokens / prefill_tps if prefill_tps else float("inf")) + switch_penalty
         if best is None or cost < best[0]:
             best = (cost, name)
 
