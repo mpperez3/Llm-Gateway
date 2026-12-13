@@ -116,6 +116,24 @@ Verificado end-to-end: con `high_water_requests=1` y dos peticiones seguidas, la
 está escrito pero **no se ha observado disparado** todavía: en las pruebas la concurrencia no
 llegó a superar el umbral.
 
+
+## Peers en producción (2026-12-13)
+
+| peer | url | ventana | modelos que sirve |
+|---|---|---|---|
+| `ada41` (sing-mgpu04, 2× Ada) | `http://192.168.110.41:11436` | 376.832 | `Qwen4-35B-A3B-Basalt` |
+| `rig` (sing-gpus-1, 7× 3090) | `http://127.0.0.1:18050` → túnel SSH a `:11436` | 263.168 | `Qwen4-35B-A3B-UD-IQ4_XS` |
+
+El rig escucha en `127.0.0.1` a propósito (su `:11436` no tiene auth), así que se alcanza con
+`llm-server-rig-tunnel.service` (unidad de usuario, `ssh -NT -L 127.0.0.1:18050:127.0.0.1:11436`).
+
+**El filtro de modelo es por el modelo pedido**: una petición de `Basalt` sólo puede ir a
+`ada41`; una de `UD-IQ4_XS` sólo al `rig`. Comparar con lo que el peer publica (en vez de con lo
+que pide el cliente) dejaba pasar Basalt a un nodo con otra cuantización y otro motor.
+
+Verificado: dos peticiones concurrentes de `UD-IQ4_XS` → `spill_routed peer=rig` (838 y 813 bytes,
+~50 s por la carga en frío del rig).
+
 ## Anti-patrones
 
 - Round-robin entre nodos: rompe la caché y multiplica el prefill.

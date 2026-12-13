@@ -155,6 +155,7 @@ def decide(
     cfg: dict[str, Any],
     group: dict[str, Any],
     *,
+    model_name: str = "",
     prompt_tokens: int,
     max_tokens: int,
     local_inflight: int,
@@ -201,7 +202,12 @@ def decide(
         ctx = peer.get("context_length") or info.get("context_length") or 0
         if ctx and needed > int(ctx):
             continue
+        # El peer sólo sirve el modelo si es el mismo que pide el cliente. Comparar con lo
+        # que publica el peer no sirve: cualquier modelo suyo pasaría el filtro y una petición
+        # de Basalt acabaría en un nodo con otra cuantía y otro motor.
         models = peer.get("models") or []
+        if models and model_name and model_name not in models:
+            continue
         if models and info.get("models") and not set(models) & set(info["models"]):
             continue
         d.eligible_peers.append(name)
@@ -275,6 +281,7 @@ def evaluate_request(
     return decide(
         cfg,
         group,
+        model_name=model_name,
         prompt_tokens=estimate_prompt_tokens(payload),
         max_tokens=int(payload.get("max_tokens") or 0),
         local_inflight=load,
