@@ -160,6 +160,29 @@ Ahora `max_prompt_tokens_to_spill: 0` (sin tope) y el coste de derivar es honest
 la espera local estimada. Verificado con 3 peticiones concurrentes de 18k tokens: las 3 salieron
 `spill_routed peer=rig` (coste 19,4 s frente a 120-180 s de espera local).
 
+
+## Cómo se ve (llama-swap no lo enseña)
+
+La decisión de derivar es del gateway (`:11435`) y una petición derivada **nunca llega** al router,
+así que la página de Activity de llama-swap no la puede mostrar: sólo ve sus propios procesos.
+Tampoco hay federación en el guard de `:11436`, de modo que quien entra por ahí (Hermes, web UI) no
+se deriva nunca.
+
+    llm-server federation              # peers, salud, ctx, modelos, resumen de la ventana
+    llm-server federation log --since 6h   # cada derivación con coste vs espera local
+    llm-server federation all --since 1d
+
+Salida real:
+
+    Grupo qwen4-tier · slots 1 · prefer: rig
+      peer     estado            ctx  modelos
+      ada41    responde       376832  Qwen4-35B-A3B-Basalt (fuera de prefer)
+      rig      responde       263168  Qwen4-35B-A3B-UD-IQ4_XS
+
+    Ultimas 8h: derivadas 58 · rechazadas 42 · fallidas 3 · evaluaciones 1597
+      motivos: no_eligible_peer 573, below_high_water 213, ...
+        13 17:03:44  Qwen4-35B-A3B-UD-IQ4_XS -> rig  coste 19.4s vs espera 120s
+
 ## Anti-patrones
 
 - Round-robin entre nodos: rompe la caché y multiplica el prefill.

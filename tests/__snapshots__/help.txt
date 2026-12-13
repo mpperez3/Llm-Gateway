@@ -37,6 +37,7 @@ positional arguments:
     requests            Show recent request logs
     logs                Show request logs and service journal hints
     hacks               List llama.cpp source/build/runtime modifications
+    federation          Show federation peers, health and recent spills
     info                Show runtime/system information
 
 options:

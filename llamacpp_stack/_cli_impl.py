@@ -26914,6 +26914,19 @@ def build_cli_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argu
     subparsers["hacks"] = p_hacks
     p_hacks.set_defaults(func=show_hacks)
 
+    from .cli.federation_status import show_federation
+
+    p_fed = sub.add_parser(
+        "federation",
+        help="Show federation peers, health and recent spills",
+        description="Que peers hay, si responden y que se ha derivado. llama-swap no puede verlo: "
+                    "una peticion derivada nunca llega al router.",
+    )
+    subparsers["federation"] = p_fed
+    p_fed.add_argument("action", nargs="?", choices=("status", "log", "all"), default="status")
+    p_fed.add_argument("--since", default="2h", help="ventana para el log (p.ej. 30m, 6h, 2d)")
+    p_fed.set_defaults(func=show_federation)
+
     p_info = sub.add_parser(
         "info",
         help="Show runtime/system information",
