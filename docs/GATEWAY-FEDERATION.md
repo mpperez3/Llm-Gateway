@@ -183,6 +183,20 @@ Salida real:
       motivos: no_eligible_peer 573, below_high_water 213, ...
         13 17:03:44  Qwen4-35B-A3B-UD-IQ4_XS -> rig  coste 19.4s vs espera 120s
 
+
+## Panel web
+
+`http://127.0.0.1:11435/federation` (y también `:11436/federation`, proxado por el guard) muestra:
+
+- contadores de la ventana: derivadas, rechazadas por el peer, fallidas, evaluaciones (con selector 30m/2h/8h/2d);
+- peers con salud, **latencia real** (`ttl_s=0`, sin caché), contexto y modelos, marcando cuál está en `prefer`;
+- barras con el motivo por el que no se derivó (`no_eligible_peer`, `below_high_water`, ...);
+- tabla de actividad: hora, modelo, peer, prompt, coste estimado frente a la espera local y resultado
+  (derivada / simulación / rechazada / fallida).
+
+Se refresca cada 3 s contra `/federation/api?since=…` (mismo JSON que consume el panel). El HTML y el
+JSON los sirve el **gateway**; el guard de `:11436` sólo los proxya, porque llama-swap no tiene esa ruta.
+
 ## Anti-patrones
 
 - Round-robin entre nodos: rompe la caché y multiplica el prefill.

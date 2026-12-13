@@ -1245,7 +1245,35 @@ def run_llamaswap_guard(args) -> int:  # type: ignore[no-untyped-def]
                 if chunk:
                     self.wfile.write(chunk)
                     self.wfile.flush()
-        def do_GET(self): self._proxy()  # type: ignore[no-untyped-def]
+        def _serve_federation(self):  # type: ignore[no-untyped-def]
+            # llama-swap no sabe de federacion: /federation se sirve desde el gateway, para
+            # poder mirarlo desde el mismo puerto en el que se mira el router.
+            try:
+                # El router no tiene por que compartir host/puerto con el gateway:
+                # se apunta al API real, no a las constantes del entorno del router.
+                _api_host = os.environ.get("LLM_SERVER_API_HOST") or "127.0.0.1"
+                _api_port = int(os.environ.get("LLM_SERVER_API_PORT") or 11435)
+                upstream = _proxy_request_to_public_api("GET", self.path, host=_api_host, port=_api_port)
+            except Exception as exc:  # noqa: BLE001
+                payload = json.dumps({"error": {"message": f"gateway no disponible: {exc}"}}).encode("utf-8")
+                self.send_response(502)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            body = upstream.content
+            self.send_response(upstream.status_code)
+            self.send_header("Content-Type", upstream.headers.get("Content-Type", "application/octet-stream"))
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):  # type: ignore[no-untyped-def]
+            if str(self.path).startswith("/federation"):
+                return self._serve_federation()
+            self._proxy()
         def do_HEAD(self): self._proxy()  # type: ignore[no-untyped-def]
         def do_POST(self): self._proxy()  # type: ignore[no-untyped-def]
         def do_PUT(self): self._proxy()  # type: ignore[no-untyped-def]

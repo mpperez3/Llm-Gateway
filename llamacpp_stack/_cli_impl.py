@@ -17639,7 +17639,35 @@ def run_llamaswap_guard(args) -> int:
                     self.wfile.write(chunk)
                     self.wfile.flush()
 
-        def do_GET(self): self._proxy()
+        def _serve_federation(self):
+            # llama-swap no sabe de federacion: /federation se sirve desde el gateway, para
+            # verlo desde el mismo puerto en el que se mira el router.
+            try:
+                # El router no tiene por que compartir host/puerto con el gateway:
+                # se apunta al API real, no a las constantes del entorno del router.
+                _api_host = os.environ.get("LLM_SERVER_API_HOST") or "127.0.0.1"
+                _api_port = int(os.environ.get("LLM_SERVER_API_PORT") or 11435)
+                upstream = _proxy_request_to_public_api("GET", self.path, host=_api_host, port=_api_port)
+            except Exception as exc:
+                payload = json.dumps({"error": {"message": f"gateway no disponible: {exc}"}}).encode("utf-8")
+                self.send_response(502)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            body = upstream.content
+            self.send_response(upstream.status_code)
+            self.send_header("Content-Type", upstream.headers.get("Content-Type", "application/octet-stream"))
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if str(self.path).startswith("/federation"):
+                return self._serve_federation()
+            self._proxy()
         def do_HEAD(self): self._proxy()
         def do_POST(self): self._proxy()
         def do_PUT(self): self._proxy()
@@ -18651,6 +18679,23 @@ def start_ctx_metadata_server(args):
                 return
             if not self._check_auth(parsed):
                 return
+            if parsed.path in {"/federation", "/federation/"}:
+                from urllib.parse import parse_qs as _pq
+                from .cli.federation_ui import render_html
+                _since = (_pq(parsed.query).get("since") or [""])[0]
+                body = render_html(_since)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if parsed.path in {"/federation/api", "/federation/state"}:
+                from urllib.parse import parse_qs
+                from .cli.federation_ui import build_state
+                since = (parse_qs(parsed.query).get("since") or ["2h"])[0]
+                return self._send_json(build_state(since))
             catalog = load_catalog(catalog_path)
             if parsed.path in {"", "/"}:
                 return self._handle_root(catalog)
@@ -19851,6 +19896,7 @@ def start_ctx_metadata_server(args):
                                         "request_id": request_id, "model": model_name,
                                         "peer": _dec.peer, "stream": bool(payload.get("stream")),
                                         "bytes": _spill_bytes,
+                                        "prompt_tokens": _dec.prompt_tokens,
                                         "local_wait_s": round(_dec.local_wait_s, 1),
                                         "spill_cost_s": round(_dec.spill_cost_s, 2),
                                     })
