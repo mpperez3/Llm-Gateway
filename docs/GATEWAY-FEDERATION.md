@@ -197,6 +197,20 @@ Salida real:
 Se refresca cada 3 s contra `/federation/api?since=…` (mismo JSON que consume el panel). El HTML y el
 JSON los sirve el **gateway**; el guard de `:11436` sólo los proxya, porque llama-swap no tiene esa ruta.
 
+
+## La carga que se medía no era la del equipo
+
+`local_inflight` salía de `REPLICA_ROUTER_STATE`: sólo contaba peticiones que habían entrado por
+el gateway (`:11435`). El tráfico de Hermes y de la web UI entra por el **router** (`:11436`) y no
+pasa por ahí, así que la federación veía carga 0 con los motores saturados y no derivaba nada.
+
+Ahora el guard cuenta las peticiones de generación vivas y las publica en `GET /guard/load`;
+el gateway usa `max(su contador, /guard/load)`. Verificado: 3 streams por `:11436` →
+`/guard/load {"total": 3}`, y la siguiente petición por `:11435` decidió con `load: 3`.
+
+El panel enseña esa carga viva (con su pico) y el umbral, que es lo que explica por qué una
+petición concreta cruzó o no el `high_water`.
+
 ## Anti-patrones
 
 - Round-robin entre nodos: rompe la caché y multiplica el prefill.

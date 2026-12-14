@@ -7,7 +7,10 @@ sola contra `/federation/api`, sin dependencias externas.
 
 from __future__ import annotations
 
+import json
+import os
 import time
+import urllib.request
 from typing import Any
 
 from . import federation as fed
@@ -36,6 +39,17 @@ def _peers(group: dict[str, Any]) -> list[dict[str, Any]]:
             "error": info.get("error"),
         })
     return out
+
+
+def _router_load() -> dict[str, int]:
+    """Carga viva del guard (:11436): es la que ve el trafico que no pasa por el gateway."""
+    try:
+        port = int(os.environ.get("LLM_SERVER_ROUTER_PORT") or 11436)
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/guard/load", timeout=0.5) as resp:
+            data = json.loads(resp.read() or b"{}")
+        return {"total": int(data.get("total") or 0), "peak": int(data.get("peak") or 0)}
+    except Exception:
+        return {"total": 0, "peak": 0}
 
 
 def build_state(since: str = "2h") -> dict[str, Any]:
@@ -78,6 +92,7 @@ def build_state(since: str = "2h") -> dict[str, Any]:
     rows.sort(key=lambda r: str(r.get("ts") or ""), reverse=True)
     return {
         "generated_at": time.time(),
+        "router_load": _router_load(),
         "since": since,
         "mode": cfg.get("mode") or "off",
         "high_water": cfg.get("high_water_requests"),
@@ -151,6 +166,7 @@ footer{padding:14px 22px;color:var(--dim);font-size:12px;border-top:1px solid va
     <div class="card"><div class="label">Derivadas</div><div class="value" id="c-routed">-</div><div class="sub" id="c-routed-sub">&nbsp;</div></div>
     <div class="card"><div class="label">Rechazadas por el peer</div><div class="value" id="c-rejected">-</div><div class="sub">503 / 404 / sin respuesta</div></div>
     <div class="card"><div class="label">Fallidas</div><div class="value" id="c-failed">-</div><div class="sub">relay roto o evaluacion</div></div>
+    <div class="card"><div class="label">Carga ahora</div><div class="value" id="c-load">-</div><div class="sub" id="c-load-sub">&nbsp;</div></div>
     <div class="card"><div class="label">Evaluaciones</div><div class="value" id="c-evaluated">-</div><div class="sub" id="c-window">&nbsp;</div></div>
   </div>
 
@@ -177,6 +193,9 @@ function render(s){
   document.getElementById('c-routed-sub').textContent = s.counts.would_route ? `${s.counts.would_route} simuladas` : '\\u00a0';
   document.getElementById('c-rejected').textContent = s.counts.rejected;
   document.getElementById('c-failed').textContent = s.counts.failed;
+  const load = s.router_load || {total:0, peak:0};
+  document.getElementById('c-load').textContent = load.total;
+  document.getElementById('c-load-sub').textContent = `pico ${load.peak} · umbral ${s.high_water}`;
   document.getElementById('c-evaluated').textContent = s.counts.evaluated;
   document.getElementById('c-window').textContent = `ventana ${s.since}`;
   document.getElementById('stamp').textContent = new Date(s.generated_at * 1000).toLocaleTimeString();

@@ -358,6 +358,22 @@ DEFAULT_THINKING_BUDGET_CAP_TOKENS = 8192
 _THINKING_CAP_CACHE: tuple[float, int] | None = None
 
 
+def _router_inflight_load(port: int, timeout_s: float = 0.4) -> int:
+    """Peticiones de chat vivas en el guard del router (:11436).
+
+    El trafico de Hermes y de la web UI entra por ahi y no pasa por el gateway, asi que sin
+    esto la federacion veia carga 0 con los motores saturados y no derivaba nada.
+    """
+    try:
+        import urllib.request as _ur
+
+        with _ur.urlopen(f"http://127.0.0.1:{int(port)}/guard/load", timeout=timeout_s) as resp:
+            data = json.loads(resp.read() or b"{}")
+        return max(0, int(data.get("total") or 0))
+    except Exception:
+        return 0
+
+
 def _thinking_budget_cap_tokens() -> int:
     """Techo de pensamiento impuesto a quien pide 0, de `thinking_budget_max_tokens` (30 s)."""
     global _THINKING_CAP_CACHE
@@ -6662,6 +6678,45 @@ class ReplicaRouterState:
 
 
 REPLICA_ROUTER_STATE = ReplicaRouterState()
+
+#: Enlace flotante al panel de federacion dentro de la UI de llama-swap. Su SPA viene compilada
+#: y no tiene puntos de extension, asi que se inyecta al vuelo en el documento HTML.
+_FEDERATION_LINK_MARK = b'data-federation-link'
+_FEDERATION_LINK = (
+    b'<a ' + _FEDERATION_LINK_MARK + b' href="/federation" title="Federacion: derivaciones a otros nodos" '
+    b'style="position:fixed;right:16px;bottom:16px;z-index:99999;display:inline-flex;align-items:center;gap:7px;'
+    b'padding:10px 14px;border-radius:999px;background:#1f6feb;color:#fff;font:600 13px/1 ui-sans-serif,system-ui;'
+    b'text-decoration:none;box-shadow:0 6px 18px rgba(0,0,0,.45)">Federacion</a></body>'
+)
+
+
+def _is_ui_document(path: str) -> bool:
+    clean = str(path or "").split("?", 1)[0]
+    return clean in {"", "/", "/index.html"}
+
+
+def _inject_federation_link(content: bytes) -> bytes:
+    if _FEDERATION_LINK_MARK in content or b"</body>" not in content:
+        return content
+    return content.replace(b"</body>", _FEDERATION_LINK, 1)
+
+#: Peticiones de chat vivas que atraviesan el guard (:11436). El trafico de Hermes y de la
+#: web UI entra por ahi, no por el gateway, asi que sin este contador la federacion creia que
+#: el equipo estaba ocioso mientras los motores estaban saturados.
+_GUARD_INFLIGHT_LOCK = threading.Lock()
+_GUARD_INFLIGHT = {"total": 0, "peak": 0}
+
+
+def _guard_inflight_bump(delta: int) -> None:
+    with _GUARD_INFLIGHT_LOCK:
+        _GUARD_INFLIGHT["total"] = max(0, _GUARD_INFLIGHT["total"] + delta)
+        if delta > 0:
+            _GUARD_INFLIGHT["peak"] = max(_GUARD_INFLIGHT["peak"], _GUARD_INFLIGHT["total"])
+
+
+def _guard_inflight_snapshot() -> dict[str, int]:
+    with _GUARD_INFLIGHT_LOCK:
+        return dict(_GUARD_INFLIGHT)
 
 #: Last time each spare route was warmed, so a burst of new conversations does
 #: not load every spare at once. Keyed by route id, guarded by its own lock.
@@ -17494,6 +17549,19 @@ def run_llamaswap_guard(args) -> int:
             return True
 
         def _proxy(self):
+            # Solo se cuenta lo que ocupa un motor: POST de generacion.
+            _counted = self.command == "POST" and "/v1/" in str(self.path) and (
+                "chat/completions" in str(self.path) or "/completions" in str(self.path)
+            )
+            if _counted:
+                _guard_inflight_bump(1)
+            try:
+                return self._proxy_impl()
+            finally:
+                if _counted:
+                    _guard_inflight_bump(-1)
+
+        def _proxy_impl(self):
             if self._blocked():
                 return
             length = int(self.headers.get("Content-Length") or "0")
@@ -17619,6 +17687,8 @@ def run_llamaswap_guard(args) -> int:
                 content = upstream.content
                 if "application/json" in (upstream.headers.get("Content-Type") or "").lower():
                     content = _normalize_openai_json_reasoning_body(content)
+                elif "text/html" in (upstream.headers.get("Content-Type") or "").lower() and _is_ui_document(self.path):
+                    content = _inject_federation_link(content)
                 self.send_header("Content-Length", str(len(content)))
                 self.end_headers()
                 if self.command != "HEAD":
@@ -17664,9 +17734,20 @@ def run_llamaswap_guard(args) -> int:
             self.end_headers()
             self.wfile.write(body)
 
+        def _serve_guard_load(self):
+            payload = json.dumps(_guard_inflight_snapshot()).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(payload)
+
         def do_GET(self):
             if str(self.path).startswith("/federation"):
                 return self._serve_federation()
+            if str(self.path).startswith("/guard/load"):
+                return self._serve_guard_load()
             self._proxy()
         def do_HEAD(self): self._proxy()
         def do_POST(self): self._proxy()
@@ -18574,6 +18655,7 @@ def start_ctx_metadata_server(args):
                     f"<br><small>key: <code>{html.escape(str(api_https.get('key_file') or ''))}</code></small>"
                 )
             endpoints = [
+                ("Federacion (derivaciones a otros nodos)", "/federation"),
                 ("OpenAI models", "/v1/models"),
                 ("Ollama tags", "/api/tags"),
                 ("Loaded models", "/api/ps"),
@@ -19842,6 +19924,10 @@ def start_ctx_metadata_server(args):
                         for _rid, _rec in REPLICA_ROUTER_STATE.records.items():
                             if str(_rid) == model_name or str(_rid).startswith(model_name + "__"):
                                 _inflight += int(_rec.in_flight)
+                    # El guard ve TODO el trafico de :11436 (incluido lo que este gateway
+                    # reenvia al router), asi que su contador es el que manda cuando es mayor.
+                    _router_load = _router_inflight_load(int(getattr(args, "public_port", 11436) or 11436))
+                    _inflight = max(_inflight, _router_load)
                     _dec = _fed.evaluate_request(
                         _fed_cfg, model_name, payload, local_inflight=_inflight
                     )
@@ -19850,7 +19936,7 @@ def start_ctx_metadata_server(args):
                         # de saber por qué una petición no cruzó el umbral.
                         log_api_event("federation_evaluated", {
                             **_dec.as_event(), "model": model_name, "mode": _fed_cfg.get("mode"),
-                            "load": _inflight})
+                            "load": _inflight, "router_load": _router_load})
                     if _dec is not None and _dec.peer:
                         log_api_event("spill_would_route", {**_dec.as_event(), "model": model_name})
                     # Modo `on`: aquí es donde la petición se va al peer de verdad.

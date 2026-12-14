@@ -99,10 +99,16 @@ See `references/routing-diagnostics.md`.
 ## Cross-host spill (federating two gateways)
 
 - The rule that makes spill safe with prefix caching: spill only when
-  `wait_local + service_local > spill_cost + service_peer`, with `spill_cost ≈ prompt_tokens /peer_prefill_tps` (cold). It self-limits to short prompts — a 200k prompt is ~50 s of cold prefill on
+  `wait_local + service_local > spill_cost + service_peer`, with  `spill_cost ≈ prompt_tokens / peer_prefill_tps + peer_switch_penalty_s` (cold, plus the cost of
+  switching node at all — a peer with the model unloaded pays its whole load). It self-limits to short prompts — a 200k prompt is ~50 s of cold prefill on
 a 4–5k t/s peer and never crosses the threshold, an 8k one is ~2 s — so the requests that spill are
 exactly the ones with no cache to lose. Any rule that ignores the cold prefill will shred the cache
 and make latency worse.
+- **Never gate spill with a fixed prompt-token cap.** A cap such as `max_prompt_tokens_to_spill: 16000`
+  reads as prudent and instead rejects exactly the traffic agents send — 15–18k tokens of prompt per
+  turn — before the cost comparison is ever reached: hundreds of decisions a day end in
+  `prompt_too_long_to_repfill` while the local queue waits minutes. Set it to `0` (no cap) and let the
+  cost rule plus the peer's context be the only gates.
 - Measure load as `max(router in_flight, arrivals inside the last avg-service window)`: `in_flight`
 is incremented *after* the decision point, so in a burst every request reads zero and nothing ever
 spills.
@@ -130,6 +136,28 @@ window is a 400 dressed as load balancing.
   `ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:<port>:127.0.0.1:<port> <user>@<host>` with
   `Restart=always` makes it a normal HTTP peer. Verify with `curl -m 5 -o /dev/null -w %{http_code}`
   through the tunnel before declaring the peer configured.
+
+## Seeing spills (llama-swap cannot)
+
+- The decision belongs to the gateway (`:11435`) and a spilled request **never reaches the router**, so
+  llama-swap's Activity page has nothing to show. The `:11436` guard has no federation either: clients
+  that enter through it (Hermes, the web UI) are never spilled at all. Say this before hunting for a
+  setting in llama-swap.
+- `llm-server federation [status|log|all] [--since 2h]` is the source of truth: peers with health,
+  context, models and whether they are in `prefer`; window counters (routed / rejected / failed /
+  evaluated); the reason histogram (`no_eligible_peer`, `below_high_water`, `prompt_too_long_to_repfill`,
+  `would_spill`); and the last spills with cost versus local wait.
+- `/federation` (HTML, refreshes every 3 s) and `/federation/api?since=…` (JSON) are served by the
+  gateway; the guard proxies those two paths so `:11436/federation` works from the port you already
+  watch. When proxying from the guard, target the API port (`LLM_SERVER_API_PORT`, 11435): the router
+  unit's `LLM_SERVER_PUBLIC_HOST/PORT` point at the router itself and the proxy loops.
+- Read the numbers before declaring it works: **spilled streams write no `openai_chat_total`**, so a
+  zero-truncation census says nothing until you cross-check `spill_routed` (with `stream: true`) and
+  `spill_failed` for the same window. Event `prompt_tokens` is worth logging on `spill_routed` too, or
+  the history reads as dashes.
+- To prove the panel actually paints, read its rendered text instead of a screenshot: the headless
+  lightpanda browser (`goto` then `eval` with `script: document.body.innerText`) returns the counters
+  and tables as text, which also tells you whether the JSON poll is reaching the gateway.
 
 ## Related design notes
 - Cache warming (idle replica prefill): `references/cache-warming-design.md`.

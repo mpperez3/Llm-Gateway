@@ -58,6 +58,11 @@ grep -h '"kind": "openai_chat_request"' "$NEW" | tail -3
 Greppear el nombre a secas devuelve silencio y te hace creer que el gateway no ejecutó nada
 mientras el `.partN` nuevo tiene decenas de miles de eventos. **Fija el fichero primero.**
 
+Para una **ventana histórica** ("qué pasó a las 16:00") no vale coger "los N ficheros más
+recientes": los `.partN` rotan cada pocos minutos y N=6 puede cubrir sólo los últimos diez. Hay que
+recorrer del más reciente al más antiguo **cortando por fecha** de modificación, no por número de
+ficheros, o el informe sale sin los eventos que buscabas.
+
 ## 4. Volumen por minuto: la forma del hueco
 
 Un hueco de minutos con **cero** eventos en el gateway y en el journal del router significa que
@@ -139,20 +144,38 @@ ssh <host> "grep -E '<fecha> <hora>' ~/.hermes/logs/agent.log ~/.hermes/logs/err
 Si ahí no hay nada y en el gateway tampoco, el fallo no fue nuestro: dilo así, sin inventar la
 causa. Mejor "no llegó ninguna petición" que una hipótesis sin evidencia.
 
-## 8. Al reparar: comprobar en qué módulo vive el código
+## 8. Al reparar: comprobar en qué copia del módulo vive el código
 
-El paquete re-exporta implementaciones **divididas**: `resolve_request_reasoning_budget`,
-`render_llamaswap_config`, `_server_supports_or_unknown` existen en `_cli_impl.py` y en
-`cli/*.py`, y **la que corre es la de `cli/`**. Parchear la copia equivocada no falla: no hace
-nada, y se pierde la sesión persiguiendo el fantasma.
+El paquete contiene implementaciones **duplicadas** y no hay una regla única de qué copia corre:
+depende del símbolo. Parchear la copia equivocada no falla — simplemente no hace nada — y se va la
+sesión persiguiendo el fantasma.
+
+- Símbolos que resuelven desde `cli/`: `resolve_request_reasoning_budget`,
+  `render_llamaswap_config`, `_server_supports_or_unknown` (`cli/server_commands`).
+- Símbolos que resuelven desde `_cli_impl.py`: el **handler HTTP del guard** de `:11436` y el
+  **builder de argparse** del CLI. Están copiados en `cli/gateway.py` y `cli/parser.py`, y editar
+  esas copias no cambia nada: la ruta sigue devolviendo 404 y el subcomando sigue sin existir.
+
+Verifica por comportamiento, no leyendo el fichero que acabas de editar:
 
 ```bash
+# función: ¿qué fichero es el que corre?
 python - <<'PY'
 import inspect, llamacpp_stack._cli_impl as impl
-f = impl.resolve_request_reasoning_budget
-print(f.__code__.co_filename, 'tiene el parche:', 'mi_marca' in inspect.getsource(f))
+print(inspect.getsource(impl.resolve_request_reasoning_budget).co_filename)
 PY
+# ruta HTTP y subcomando: se prueban de verdad
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:11436/<ruta-nueva>
+llm-server <subcomando> --help >/dev/null && echo 'el subcomando existe'
 ```
+
+Si la prueba no cambia, aplica el parche en la otra copia y repite. Y recuerda que lo que corre es
+la instalación (`~/.local/opt/llm-server/python/llamacpp_stack/`), no el checkout: copia el fichero
+y reinicia el unit antes de dar nada por hecho.
+
+Añadir un subcomando nuevo son **tres** ediciones, no una: registrar en `_cli_impl.py` (el que
+manda), registrar en `cli/parser.py` (por coherencia y tests) y regenerar el snapshot de ayuda
+borrando `tests/__snapshots__/help.txt` y volviendo a correr el test, que lo recrea.
 
 En los tests, parchea el módulo activo (`llamacpp_stack.cli.server_commands`), no `_cli_impl`:
 si no, el test pasa en verde sin probar el cambio.
