@@ -17070,7 +17070,20 @@ def _apply_request_compat(payload, args=None):
 
             ceiling = _ctx_ceiling_for_model(payload.get("model"))
             estimate = _est(payload)
-            budget = max(1, ceiling - estimate - 1024)
+            # El techo de pensamiento que se manda (o se inyecta) ocupa contexto de verdad:
+            # Basalt genera los tokens de razonamiento y despues continua con el prompt
+            # alargado, con el mismo max_tokens. Sin reservarlos, una peticion que cabia en
+            # la primera pasada revienta al cerrar el presupuesto (~8k) con
+            # context_overflow, el cliente lo ve como 400 y se va a fallback.
+            _tb_req = payload.get("reasoning_budget_tokens")
+            if _tb_req is None:
+                _tb_req = payload.get("thinking_budget_tokens")
+            try:
+                _tb_reserve = int(_tb_req) if isinstance(_tb_req, (int, float)) and int(_tb_req) > 0 else _thinking_budget_cap_tokens()
+            except Exception:
+                _tb_reserve = 0
+            _slack = 1024 + max(0, _tb_reserve) + (estimate // 20)
+            budget = max(1, ceiling - estimate - _slack)
             for key in ("max_tokens", "max_output_tokens", "max_completion_tokens"):
                 value = payload.get(key)
                 if isinstance(value, int) and value > budget:
@@ -17482,7 +17495,20 @@ def _rewrite_engine_compat_body(body):
 
             ceiling = _ctx_ceiling_for_model(payload.get("model"))
             estimate = _est(payload)
-            budget = max(1, ceiling - estimate - 1024)
+            # El techo de pensamiento que se manda (o se inyecta) ocupa contexto de verdad:
+            # Basalt genera los tokens de razonamiento y despues continua con el prompt
+            # alargado, con el mismo max_tokens. Sin reservarlos, una peticion que cabia en
+            # la primera pasada revienta al cerrar el presupuesto (~8k) con
+            # context_overflow, el cliente lo ve como 400 y se va a fallback.
+            _tb_req = payload.get("reasoning_budget_tokens")
+            if _tb_req is None:
+                _tb_req = payload.get("thinking_budget_tokens")
+            try:
+                _tb_reserve = int(_tb_req) if isinstance(_tb_req, (int, float)) and int(_tb_req) > 0 else _thinking_budget_cap_tokens()
+            except Exception:
+                _tb_reserve = 0
+            _slack = 1024 + max(0, _tb_reserve) + (estimate // 20)
+            budget = max(1, ceiling - estimate - _slack)
             for key in ("max_tokens", "max_output_tokens", "max_completion_tokens"):
                 value = payload.get(key)
                 if isinstance(value, int) and value > budget:

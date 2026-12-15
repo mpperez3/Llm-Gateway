@@ -98,6 +98,14 @@ See `references/routing-diagnostics.md`.
 
 ## Cross-host spill (federating two gateways)
 
+- **Never claim spill "works" from configuration.** Read the decision events and then trigger the real
+  path: N concurrent streams into the entry point clients actually use, a follow-up request through the
+  gateway, and the `spill_routed` event with its peer and bytes. Three separate defects in this area
+  looked correct in `conf.json` and in the code and only showed up when the path was exercised:
+  a fixed prompt cap rejecting every real prompt, an eligibility filter comparing the wrong model, and
+  a load signal that counted zero because it watched the other entry point. When the user says "no
+  parece estar funcionando", believe the observation and go find the gate, not the config.
+
 - The rule that makes spill safe with prefix caching: spill only when
   `wait_local + service_local > spill_cost + service_peer`, with  `spill_cost ≈ prompt_tokens / peer_prefill_tps + peer_switch_penalty_s` (cold, plus the cost of
   switching node at all — a peer with the model unloaded pays its whole load). It self-limits to short prompts — a 200k prompt is ~50 s of cold prefill on
@@ -109,9 +117,16 @@ and make latency worse.
   turn — before the cost comparison is ever reached: hundreds of decisions a day end in
   `prompt_too_long_to_repfill` while the local queue waits minutes. Set it to `0` (no cap) and let the
   cost rule plus the peer's context be the only gates.
-- Measure load as `max(router in_flight, arrivals inside the last avg-service window)`: `in_flight`
-is incremented *after* the decision point, so in a burst every request reads zero and nothing ever
-spills.
+- **Measure load where the traffic enters, or you will measure zero.** The gateway's own counter only
+  counts requests that came in through `:11435`; Hermes and the web UI enter through the router
+  (`:11436`) and never touch it, so a saturated box reads `load: 0` and nothing spills. The guard wraps
+  its proxy, counts in-flight `POST /v1/*completions`, and publishes `GET /guard/load` (`{total, peak}`);
+  the gateway decides with `max(own counter, /guard/load)`. Bump the counter in a `try/finally` around a
+  thin proxy wrapper (rename the real body to `_proxy_impl`, never re-indent it) — a counter that leaks
+  on an early return disables spill for good. Prove it: 3 concurrent streams through `:11436` →
+  `/guard/load` reads 3, and the next request through `:11435` logs `load: 3` (it read 0 before).
+- Do not trust a bare `in_flight` read for the burst case either: it is incremented *after* the decision
+  point, so in a burst every request reads zero and nothing ever spills.
 - The peer's window is a hard filter (`prompt + max_tokens <= peer.ctx`). Deriving into a smaller
 window is a 400 dressed as load balancing.
 - Cross-quant or cross-engine spill changes the answer. Declare an equivalence group per model,
@@ -158,6 +173,19 @@ window is a 400 dressed as load balancing.
 - To prove the panel actually paints, read its rendered text instead of a screenshot: the headless
   lightpanda browser (`goto` then `eval` with `script: document.body.innerText`) returns the counters
   and tables as text, which also tells you whether the JSON poll is reaching the gateway.
+- llama-swap's UI is a compiled SPA with no extension point, so the panel is not a tab you can add: put
+  the link in the gateway landing page **and** inject a floating anchor into the proxied HTML
+  (`</body>` → `<a data-… href="/federation">…</a></body>`, idempotent via the marker attribute). Limit
+  the injection to `text/html` responses with `Content-Length` on the document paths (`/`, `/index.html`)
+  so assets and SSE streams are never buffered.
+- Since the guard holds one long-lived SSE connection per client, raise its fd limit: the systemd
+  default of 1024 runs out with a few agents plus the UI. A drop-in with `LimitNOFILE=65536` survives
+  installer regeneration of the unit, unlike editing the unit itself.
+- Peer health is not the same as a peer able to load: `/v1/models` answers 200 while the host has no RAM
+  and every real request returns `503 RAM ran out loading`. Show it as "responde" rather than "ok" and
+  count `spill_rejected_by_peer` statuses in the window before believing a peer is usable.
 
 ## Related design notes
 - Cache warming (idle replica prefill): `references/cache-warming-design.md`.
+- Cross-host spill: claves de `federation`, orden de decisión, vocabulario de motivos y receta de
+  verificación en vivo: `references/cross-host-spill-config.md`.

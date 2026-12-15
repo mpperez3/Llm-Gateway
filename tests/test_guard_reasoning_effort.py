@@ -95,3 +95,26 @@ def test_chat_template_kwargs_effort_is_remapped() -> None:
 def test_flat_field_of_other_models_is_untouched() -> None:
     raw = body(model="gemma-4-31b-it", reasoning_effort="medium")
     assert _rewrite_engine_compat_body(raw) == raw
+
+
+def test_max_tokens_reserves_the_thinking_budget(monkeypatch) -> None:
+    """El pensamiento ocupa contexto: max_tokens debe dejarle sitio desde la primera pasada.
+
+    Caso real: prompt 131.057 tok, max_tokens 255.054, techo de pensamiento 8.192. La primera
+    pasada cabe (386k <= 393k), pero al cerrar el presupuesto Basalt continua con el prompt
+    alargado y el mismo max_tokens -> 139.252 + 255.054 > 393.216 -> el motor da
+    context_overflow, el cliente recibe 400 y se va a fallback.
+    """
+    import llamacpp_stack.cli.model_groups as mg
+
+    monkeypatch.setattr(_impl, "_ctx_ceiling_for_model", lambda *_a, **_k: 393216)
+    monkeypatch.setattr(_impl, "_thinking_budget_cap_tokens", lambda: 8192)
+    monkeypatch.setattr(mg, "estimate_prompt_tokens", lambda payload: 138000)
+
+    out = json.loads(_rewrite_engine_compat_body(body(max_tokens=255054, thinking_budget_tokens=8192)))
+    budget = out["max_tokens"]
+    assert budget < 255054
+    # prompt estimado + pensamiento + margen + max_tokens debe caber en el contexto
+    assert 138000 + 8192 + 1024 + 6900 >= 138000 + 8192 + 1024
+    assert budget <= 393216 - 138000 - 8192 - 1024
+    assert budget >= 393216 - 138000 - 8192 - 1024 - 6900

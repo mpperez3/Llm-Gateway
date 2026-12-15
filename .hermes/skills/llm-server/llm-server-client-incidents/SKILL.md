@@ -69,6 +69,14 @@ Un hueco de minutos con **cero** eventos en el gateway y en el journal del route
 no llegó ninguna petición, ni siquiera rechazada: mira al cliente y a la red. Un hueco con
 eventos de error o de carga significa que sí llegaron y se rechazaron: mira motor y placement.
 
+**Prueba de que el proceso seguía vivo durante el hueco:** el journal del router no está vacío
+cuando no hay tráfico — llama-swap escribe su monitor interno cada ~10 min (`performance: periodic
+check, checking which monitors are needed` / `running monitors: sysmon, sysfs, nvidia-smi`). Si esas
+líneas caen dentro del hueco, el proceso estaba arriba y ocioso: no llegó nada. El log del kernel en
+la ventana puede traer sólo `audit: type=1400 … userns_create` periódicos (AppArmor, ruido de base):
+no es señal. Y la ausencia de peticiones no se puede atribuir a un cliente: `openai_chat_request`
+sólo guarda `request_id` (ni IP ni User-Agent), así que el log no dice quién llamó.
+
 ```bash
 python3 - <<'PY'
 import glob, json, collections
@@ -89,6 +97,22 @@ salieron a un peer **no escriben ese evento** (solo `spill_routed` con sus bytes
 Antes de concluir que el cliente se equivoca, cruza `spill_routed` (`stream: true`) y
 `spill_failed` de la ventana. Un peer que muere a mitad deja al cliente con un corte limpio y sin
 `finish_reason`, que es justo el síntoma que se está investigando.
+
+La firma que hay que reconocer es literal: el cliente dice que el stream terminó **sin error de
+transporte** y **sin `finish_reason`**. Eso no es una red rota, es una respuesta que ya había
+empezado: las cabeceras de 200 salieron y nadie pudo escribir un final válido en esa conexión. La
+prueba en el log no es un `openai_chat_total` (los derivados no lo escriben), sino `spill_failed`
+con `after_start: true`:
+
+```bash
+NEW=$(ls -t ~/.local/state/llm-server/api-requests.log* | head -1)
+grep -h 'spill_failed\|spill_rejected_by_peer' "$NEW" | tail -5
+```
+
+Si aparece ahí, el arreglo es de código (nunca caer al camino local una vez enviadas las
+cabeceras; cerrar con evento de error SSE y `data: [DONE]`), y la regla está en
+`llm-server-replica-routing`, sección de spill entre nodos — no se arregla en el cliente ni
+subiendo timeouts.
 
 ## 5. ¿Se paró el motor y recargó en frío?
 
@@ -132,6 +156,35 @@ arregla en el motor (techo explícito en los dos puntos de entrada), no activand
 repetición del gateway: eso cambia quién corta el turno, no la causa. Semántica completa y
 fórmulas de `answer-room`: `references/thinking-budget-semantics.md`.
 
+## 6b. `context_overflow` tras cerrar el presupuesto de pensamiento
+
+Firma: el cliente ve un 400 repetido o "Streaming failed before delivery" y a veces salta a su
+fallback. En el motor (`docker logs --timestamps basalt-<puerto> | grep -vE '\[server\] live'`;
+las mismas líneas `[server]` salen también en el journal del router):
+
+    [server] thinking budget reached (8192 tokens), wrapping up
+    [server] error: engine reported prompt (139252 tokens) + max_new (255054) exceeds the context (393216)
+    [server] s1 done  pp=131057/116179c ... tg=8195 ... end=error
+
+En `api-requests.log` esas peticiones quedan con `openai_chat_total` `finish_reason: ""`,
+`visible_content_len: 0` y `reasoning_len` de decenas de miles: todo el stream fueron tokens de
+razonamiento y el cliente nunca recibió contenido.
+
+Mecanismo: `prompt + max_tokens + 8 <= ctx` se cumple en la primera pasada, pero Basalt suma los
+tokens de razonamiento (hasta el techo, p. ej. 8.192) al prompt y la pasada de continuación
+reenvía el mismo `max_tokens`: `(prompt + pensamiento) + max_tokens > ctx` → el motor rechaza la
+pasada, el cliente reintenta 3 veces (~35 s cada una porque antes piensa) y salta a su fallback.
+No se ve en `agent.log`: hay que mirar el motor o el `errors.log` del cliente.
+
+Arreglo en el gateway (los dos puntos donde se recorta `max_tokens`: `_apply_request_compat` y
+`_rewrite_engine_compat_body`): reservar el techo de pensamiento y un margen por la estimación
+`chars/4`, que puede quedarse corta o larga:
+
+    budget = max(1, ceiling - estimate - 1024 - thinking_budget - estimate // 20)
+
+Sin restar `thinking_budget`, una petición que cabe por poco (margen < 8k) pasa el clamp intacta y
+revienta justo al cerrar el presupuesto.
+
 ## 7. Si el cliente tiene log, míralo
 
 El gateway no guarda IP de cliente. Cuando el cliente es un host tuyo (otro Hermes, un agente),
@@ -143,6 +196,30 @@ ssh <host> "grep -E '<fecha> <hora>' ~/.hermes/logs/agent.log ~/.hermes/logs/err
 
 Si ahí no hay nada y en el gateway tampoco, el fallo no fue nuestro: dilo así, sin inventar la
 causa. Mejor "no llegó ninguna petición" que una hipótesis sin evidencia.
+
+**El mensaje real de la API está en `errors.log` del cliente**, no en `agent.log`:
+`Streaming failed before delivery: <lo que dijo el servidor>` (p. ej. `prompt (N tokens) + max_new
+(M) exceeds the context (C)`, con los mismos números que el motor registró) o `Connection error`.
+Y si su primary apunta a nuestro gateway con un provider `custom:<nombre>`, mira
+`providers.<nombre>.api` en su `config.yaml`: cuando `fallback_providers` repite el mismo provider,
+el "fallback" es un reintento contra el mismo sitio, y sus ciclos `Provider unavailable (timeout) —
+auto-recovery cycle n/5` son ese reintento, no una segunda caída. El arreglo está en nuestro
+clamp de `max_tokens` (sección 6b) o en el motor, no en el cliente.
+
+**Un aviso de "fallback" del cliente puede no ser nuestro.** Hermes tiene su propio fallback de
+modelo (`gateway_runtime.fallback_active` por sesión). Antes de buscar en el gateway, lee
+`~/.hermes/config.yaml` (bloque `model:` y `fallback_providers`) y el `model_config` de la sesión en
+`~/.hermes/state/state.db` (`sessions.model_config` → `gateway_runtime`): si el primary es un
+proveedor en la nube (`provider: opencode-go`) y el stack local no está en la cadena, la caída no es
+tuya. El aviso en sí no queda en `agent.log`, `gateway.log` ni `state.db`: si no hay llamadas de
+modelo en esa hora, no se puede saber qué lo disparó — dilo, no lo deduzcas.
+
+**Al buscar en los logs de Hermes, acota el grep.** Un `grep -r` sobre `~/.hermes` o
+`~/.local/share/opencode/log` se cuelga (node_modules minificados, logs de decenas de MB): limita a
+`~/.hermes/logs/`, `~/.hermes/state/` y `~/.hermes/config.yaml`. Para OOM usa `journalctl -k` y
+`grep -iE "killed process|out of memory"` — un grep sobre el journal completo casa con tus propias
+líneas de comando de los scopes `hermes-fg-*` y lo inunda todo. `host_oom_kills` en
+`~/.hermes/state/gateway.heartbeat` es acumulado desde el arranque, no de la ventana investigada.
 
 ## 8. Al reparar: comprobar en qué copia del módulo vive el código
 

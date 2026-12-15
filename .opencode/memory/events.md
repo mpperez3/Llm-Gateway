@@ -1,7 +1,7 @@
 ---
 memory_file: events
 version: 1
-updated: 2026-12-10
+updated: 2026-12-15
 load: on_demand
 scope: repo
 ---
@@ -15,6 +15,7 @@ al pasar de ahí, mover las más antiguas a `events-<año>.md`.
 
 ## 2026-12
 
+- **2026-12-15 (incidente 02:15, sin pérdida propia)** · Un cliente reportó «fallback desde las 02:15». El stack local **no** cayó: manager y router activos desde el 14-dic 09:26 con `NRestarts=0`, sin OOM ni Xid; el router seguía vivo en el hueco (sus monitores de performance a las 02:14:54, 02:25:09 y 02:35:29). Entre las **02:07:50 y las 02:38:43** entraron **cero** peticiones (0 eventos en `api-requests.log`; última antes `finish_reason=tool_calls`, reanuda con `replica_cache_warm_failed`). Único fallo objetivo en la ventana: red saliente (Telegram `ConnectError` 02:07:45, `Bad Gateway` 02:12:44, `ReadTimeout` 02:13:10). Hermes está con `provider: opencode-go`, `fallback_providers: []`; ni `agent.log` ni `state.db` guardan el aviso. El gateway no registra IP de cliente en `openai_chat_request` (sólo `request_id`), así que no se puede saber quién llamó.
 - **2026-12-10 (evaluación)** · `rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B` investigado y **no adoptado**: sidecar de 24 MB (11,75 M params) que itera las capas 12..28 hasta 3 pasadas (40/56/72 efectivas) sobre `Qwen/Qwen4-35B-A3B-FP8` (33 shards, ~35 GB). Inservible en Basalt/NInfer (el bucle no se expresa en un pack); en vLLM sería posible (`vllm.general_plugins` + `VLLM_LOOPED_CKPT`) pero exige pesos FP8 y sólo cabe en las Ada con TP=2. Coste ~1,37× por token en adaptativo (T̄ 1,92). Cifras autoinformadas, 0 descargas. Detalle: `docs/ADAPTIVE-LOOPED-QWEN4.md`.
 - **2026-12-10 (despliegue remoto)** · Basalt + pack GSQ desplegados en `sing-mgpu04` (2× RTX 4500 Ada, 24 GB, sm_89): pack copiado (29.993.269.083 B, sha256 `bf3734c5…` idéntico al local y al del hub), motor en `~/llm-tests/basalt-ada` y wrapper `ninfer-server` reescrito para **podman rootless sin CDI** (el host no tiene docker ni sudo; el GPU entra por bind-mount de `/dev/nvidia*` + librerías del driver). Publicado `Qwen4-35B-A3B-Basalt` con **ctx 376.832**, 14,9 GB en la GPU 0, `every expert is resident`, KV elástico 0,5/4,1 GiB. **Medido allí (bloque `timings`, caché fría con nonce)**: 2,7k → prefill 4.525 / decode 166 t/s; 48k → prefill 4.963 / decode 106 t/s; carga en frío 100 s (la primera cifra de 63 t/s era ruido de arranque, no del motor). Frente al 4090 local (9,2-9,7k / 238-251) encaja con el hardware: la 4500 Ada tiene ~la mitad de cómputo y 432 GB/s frente a 1.008. · Trampa: el venv del árbol apunta a `/home/martin/.local/share/uv/python/cpython-3.12-linux-x86_64-gnu` (sin la versión de parche), así que hay que montar ese prefijo dentro del contenedor y crear el alias del directorio; si no, `cannot run /b/.venv/bin/python`.
 - **2026-12-10 (réplicas y warmup)** · Réplicas reactivadas (`replicas.enabled: true`, `max: 1`, y por modelo en Basalt `vram_mib: 16000`): se crean 23 rutas `__replica_0` y se verificó que la de Basalt carga en la GPU 1 y responde 200. El **warm-up del router deja de fijar un modelo al arrancar**: pasa a `router_warmup.enabled` (por defecto **off**) y registra `router_warmup_skipped`; tras reiniciar, las dos tarjetas quedan a 18 MiB hasta que llega una petición. Evidencia: `config.yaml` (ruta `__replica_0`), `nvidia-smi`, log de peticiones.
