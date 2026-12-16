@@ -76,6 +76,29 @@ local  PYTHONPATH=$PWD <project-venv>/bin/python /tmp/clamp_probe.py   -> 376832
    returning 200 with `choices[0].finish_reason` set; then report commit, hosts, files synced and probe
    outputs.
 
+## Rolling out a new engine build (not just `llamacpp_stack/`)
+
+An engine fork's binary needs the matching Python `serve/` tree, interpreter and CUDA libs on the
+host, not only the binary:
+
+1. Sync the **repo tree at the built tag** (ships `uv.lock`, `pyproject.toml`, `serve/`):
+   `git -C <repo> archive <tag> | ssh host 'tar -x -C <repo>'`; then `rsync -az --exclude=__pycache__
+   .venv serve host:<repo>/`, copy `bin/<engine>` (keep `bin/<engine>.old-<prev>`) and the new CUDA
+   runtime libs beside the old ones (`cuda12libs/libcublas.so.13`, `libcublasLt.so.13`,
+   `libcudart.so.13`; old binaries keep using the `.12` set).
+2. Apply the catalog override keys **on that host** (`kv`, `max_context`, `max_running`,
+   `kv_resident`, `ple_io`, `ablate`, `reasoning_budget_tokens`, `ctx_size`), backup the catalog
+   first, then `~/.local/bin/llm-server update` and `systemctl --user restart
+   llm-server-manager llm-server-router`. Wrapper paths differ per host (`~/.local/bin/ninfer-server`
+   dispatch: `*.basalt` → basalt, anything else → ninfer).
+3. One real request through the router, then verify the startup line of the container:
+   `docker|podman logs <name> | grep -E 'ctx=.*kv='` (see `ctx=... kv=... ablate=... kv-resident=...`);
+   the rendered `config.yaml` alone proves nothing.
+4. Check host RAM first: an engine host with MemAvailable near zero refuses with
+   `RAM ran out loading (N MiB free)` even when the model fits VRAM. `free -m` plus per-cgroup
+   `memory.current` tells whether a process owns it; if no process does, the host needs a reboot
+   (not possible without sudo — hand it to the user).
+
 ## Pitfalls
 
 - **The repo checkout is not what runs** on local or `.41` (the installed copy under
@@ -96,6 +119,21 @@ local  PYTHONPATH=$PWD <project-venv>/bin/python /tmp/clamp_probe.py   -> 376832
 - **CI green on one host is not fleet green**: the same probe on each host is the acceptance test; the
   ceilings differ by host (e.g. 376832 on local/`.41`, 245760 on `.50`), so compare the *clamped*
   output with the host's expected value rather than assuming identical numbers.
+- **A code sync is not a config rollout.** `llamacpp_stack/` can be identical on every host while
+  each host's `catalog.json` renders different flags: local may run `kv nvfp4`, `max_context
+  1048576`, `max_running 2`, `kv_resident 131072`, `ple_io ram`, `ablate`, `ctx_size 1032192` while
+  `.41` still renders `kv k8v4`, `max_context 393216`, one slot. After any "deploy everything", list
+  the override keys + `ctx_size` per host (see `llm-server-remote-deploy` for `.41`) and say which
+  levers are still local-only instead of claiming parity.
+- **An engine fork's serve layer is at the tag, not in the binary.** Missing pieces show up as
+  `basalt serve: error: /b/.venv/bin/python did not run serve/doctor.py (exit code 1)` (no `.venv`
+  or stale `serve/`) or `/b/uv.lock cannot be read` (repo tree isn't at the built tag). Ship
+  `serve/`, `.venv`, `uv.lock`/`pyproject.toml` together with the binary.
+- **`.venv/bin/python` in the engine repo is an absolute symlink to `/home/martin/...`.** On a host
+  whose user is `mpperez3` it looks dangling in a host shell (`No such file or directory`), but the
+  wrapper bind-mounts that host's `~/.local/share/uv/python` at `/home/martin/.local/share/uv/python`,
+  so it resolves inside the container. Do not rewrite the symlink; verify by making a real request,
+  or confirm the uv python dir has the matching `cpython-3.X...` entry.
 - **A config change is catalog override → `llm-server update` → verify the container, not the YAML.**
   `server_overrides.<backend>` keys render as `--kebab-case` flags; `llm-server update` regenerates
   `config.yaml` and restarts the router on its own (`Restarting llm-server-router.service to free

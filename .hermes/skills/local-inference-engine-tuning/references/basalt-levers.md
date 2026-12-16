@@ -241,6 +241,38 @@ bandwidth-bound and extra VRAM adds no tok/s:
   it measured no gain: prefill 12,480 vs 12,448 t/s and decode within noise; it costs 10.7 GiB
   RAM per process and only helps if the table sits on a slow disk.
 
+## Full 1M context: measured, and where the gateway stops you
+
+On the 4090 with `--max-context 1048576 --kv nvfp4 --kv-resident 131072 --max-running 2`
+(catalog `ctx_size` 1,032,192), a real 1,023,534-token prompt sent direct to the engine's own
+port answered `finish=stop`:
+
+| metric | value |
+|---|---|
+| prompt tokens (usage) | 1,023,534 |
+| prefill | 8,196 t/s (124.9 s); repeat 8,390 t/s (122.0 s) |
+| decode at 1.02M ctx | 65.4 t/s (30 tokens) vs ~220-273 t/s at short ctx |
+| VRAM per card | 17.1 / 18.4 GiB of 24.5 (`kv 0.8/4.5GiB cuda0 elastic slots=2 ceiling=2097152`) |
+| host RAM per engine process | 40.6 → 46 GiB (KV beyond kv-resident sits in RAM) |
+
+Build the stress prompt by repeating generated words and read the real token count from
+`usage.prompt_tokens` on a small sample first (this corpus came out at 4.27 chars/token, not the
+gateway's 3.6). Set `chat_template_kwargs.enable_thinking=false` to test the window without
+thinking tokens, and `cache_prompt=true` if a repeat should reuse the prefix — a direct request
+without it re-prefilled the whole 1M in 122 s (`cached_tokens: 0`).
+
+**The gateway caps usable context far below the published window.** `estimate_prompt_tokens`
+counts `chars / 3.6` (`CHARS_PER_TOKEN`), and the max_tokens clamp subtracts
+`1024 + thinking reserve (8192) + estimate//20`:
+- prose tokenizes at ~4.3 chars/token, so the estimate overstates tokens ~19 % and the 5 % pad
+  adds more → with `ctx_size` 1,032,192 the largest prompt that still gets a usable
+  `max_tokens` is ~815,000 tokens;
+- above that the clamp lands on `max(1, …)`: a 994,425-token prompt through `:11435` logged
+  `max_tokens_clamped asked=64 budget=1 entry=gateway` and returned exactly 1 token
+  (`finish=length`, content "OK") — looks like a broken model, it is the estimator.
+To let clients use the whole window, count with the engine's `/tokenize` endpoint (or use a
+measured chars/token ratio and drop the 5 % pad for prose); raising `ctx_size` alone does not.
+
 ## Uncensoring lever: refusal-direction bank (`--ablate`)
 
 Basalt has no LoRA loading, so the llama.cpp adapter (`--lora`, e.g. the Heretic rank-2 LoRA) is
