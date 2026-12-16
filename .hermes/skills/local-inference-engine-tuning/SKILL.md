@@ -38,6 +38,7 @@ wait for the load instead, and test that honestly: `references/cold-load-waits.m
 5. **Keep the model's capabilities on** (vision, thinking, tools). Disabling a feature is not a speed lever here.
 6. **Never declare a lever dead because a doc says so** — try it, then record the failure with the error it produced.
 7. **During a maintenance window the public model keeps ONE card and the other stays free for your tests.** The user states this when the work starts and repeats it if both cards end up busy ("tienes una gpu para ti y pruebas"): unloading the public model to seat an experiment on the second card is the mistake to avoid.
+8. **Every lever found — speed, quality or context — is pushed to poly-nas, always.** It is a hard rule from the user: send it through the `llm-stack-tips-a2a` workflow (A2A message, or its `~/compartida/llm-stack-tips` KB by SSH when A2A times out). Do it before reporting the result, without waiting to be asked.
 
 ## Procedure
 
@@ -58,6 +59,7 @@ wait for the load instead, and test that honestly: `references/cold-load-waits.m
 
 ## Pitfalls
 
+- **Maintenance mode cuts remote clients and stalls their cross-checks.** `llm-server maintenance on` answers 503 to every non-loopback client; if a remote peer (poly-nas) routes its LLM through this gateway, its A2A replies hang/time out, so an outbound A2A `message/send` can time out while the terminal and agent card still answer. Turn maintenance on only for the measurement window and off right after; if you need to deliver something to that peer during the window, do it through its KB files instead.
 - **At max context the memory budget is the whole game.** Weights + workspace + recurrent state leave only hundreds of MiB; "keep everything on the GPU" KV flags OOM instantly. Read free VRAM right after startup and let that, not the doc, decide which knobs exist.
 - **An external drafter costs ~0.5–0.8 GiB.** At max context with a 20 GiB model it OOMs even after shrinking the workspace and dropping state slots; the only ways to fit it are lower context or lower quant, both off the table. Stop after two failed attempts instead of grinding workspace size.
 - **Explicit `--spec <backend>` usually disables the engine's free drafting paths** (n-gram/copy lookup). More drafts per round is not faster: judge by acceptance ratio and tokens per round, and let the automatic mode compete.

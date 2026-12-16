@@ -118,3 +118,12 @@ def test_max_tokens_reserves_the_thinking_budget(monkeypatch) -> None:
     assert 138000 + 8192 + 1024 + 6900 >= 138000 + 8192 + 1024
     assert budget <= 393216 - 138000 - 8192 - 1024
     assert budget >= 393216 - 138000 - 8192 - 1024 - 6900
+
+
+def test_ninfer_default_max_tokens_reserves_thinking() -> None:
+    """Sin max_tokens del cliente, el default debe dejar hueco para el pensamiento inyectado."""
+    f = _impl._ninfer_default_max_tokens
+    v = f(393216, 131057, 8192)
+    assert v <= 393216 - 131057 - 8192 - 512
+    assert v > 393216 - 131057 - 8192 - 512 - (131057 // 20) - 1
+    assert f(2048, 2000, 8192) == 1024

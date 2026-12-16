@@ -98,3 +98,5 @@ una regla, gana el código: repórtalo y propón corregir esta lista.
     se hace en cada hallazgo, sin esperar a que lo pidan. *Origen: 2026-12-16 — "esta es una
     regla dura para todas las palancas que encontremos de mejora de rapidez, calidad o
     contexto. Se debe hacer siempre".*
+35. **En toda prueba de configuración se reportan siempre**: contexto (ctx) antes y después, y
+    velocidad antes y después. Sin eso el informe no está completo. *Origen: 2026-12-16.*

@@ -374,6 +374,17 @@ def _router_inflight_load(port: int, timeout_s: float = 0.4) -> int:
         return 0
 
 
+def _ninfer_default_max_tokens(ctx: int, est_prompt_tokens: int, think_reserve: int) -> int:
+    """max_tokens por defecto cuando el cliente no manda max_tokens.
+
+    El hueco restante se recorta por el techo de pensamiento que el gateway inyecta y un
+    margen de estimacion; si no, el pensamiento se come el sitio de la respuesta y, al cerrar
+    su presupuesto, el prompt alargado ya no cabe (context_overflow, stream vacio).
+    """
+    est_pad = max(0, int(est_prompt_tokens) // 20)
+    return max(1024, int(ctx) - int(est_prompt_tokens) - est_pad - 512 - max(0, int(think_reserve)))
+
+
 def _thinking_budget_cap_tokens() -> int:
     """Techo de pensamiento impuesto a quien pide 0, de `thinking_budget_max_tokens` (30 s)."""
     global _THINKING_CAP_CACHE
@@ -20487,8 +20498,12 @@ def start_ctx_metadata_server(args):
                     except Exception:
                         _chars = 0
                     _est_prompt_tokens = _chars // 3  # conservative (fewer chars/token)
+                    try:
+                        _think_reserve = _thinking_budget_cap_tokens()
+                    except Exception:
+                        _think_reserve = 0
                     if _ctx > 0:
-                        _pred = max(1024, _ctx - _est_prompt_tokens - 512)
+                        _pred = _ninfer_default_max_tokens(_ctx, _est_prompt_tokens, _think_reserve)
                     else:
                         _pred = _positive_int((_effective_llama_server_options(model_entry, _rb_defaults) or {}).get("predict"))
                     if _pred:

@@ -224,7 +224,22 @@ bandwidth-bound and extra VRAM adds no tok/s:
 - **Concurrency:** `--max-running N` (1..64, default 1) gives N continuous-batching slots on one
   GPU; two full 393k conversations = 8.2 GiB KV → ~22.1 GiB total (tight but fits). Batch
   windows are sized for N at start, so more costs more memory. `--spec` stays at the pack
-  default (6 for DFlash2 here).
+  default (6 for DFlash2 here). **Measured: the slots only batch with `--kv nvfp4`**; with
+  `--kv k8v4` and N>1 the engine warns `--kv k8v4 with 2 slots: the slots take turns (no
+  batch kernels for this K/V)` and there is no batch gain. With nvfp4 + `--max-running 2`
+  (4090, 2 × 512-token requests at once): wall 7.4 s → 3.3 s, aggregate ~140 → ~300-310 tok/s;
+  a single request stays ~218-223 tok/s. 3 concurrent with 2 slots ~275-281 tok/s aggregate.
+  `--kv nvfp4` costs +0.004..0.008 KLD vs int8 (doc).
+- **More context using host RAM:** `--max-context 1048576 --kv nvfp4 --kv-resident 131072`
+  (N cells per slot in VRAM, the rest of the KV in pinned RAM; min 20,480). With
+  `--max-running 2` it starts as `kv 0.8/4.5GiB cuda0 elastic slots=2 ceiling=2097152`,
+  ~17.1 GB VRAM used, and a 420,046-token prompt answered 200 (prefill 10,337 t/s, 40.6 s,
+  ~16 output tokens). `ctx_size` in catalog set to 1,032,192 so `/v1/models` and the gateway
+  clamp use the new window. Without `--kv-resident` 1M only fits with 1 slot (~21 GiB).
+- **`--ple-io ram`** (no separate flag needed for the table itself): locks the 10.7 GiB n-gram
+  table in host RAM (`loaded 24.9GiB cuda0=13.3GiB ram=0.9GiB n-gram table=10.7GiB`). On NVMe
+  it measured no gain: prefill 12,480 vs 12,448 t/s and decode within noise; it costs 10.7 GiB
+  RAM per process and only helps if the table sits on a slow disk.
 
 ## Uncensoring lever: refusal-direction bank (`--ablate`)
 
