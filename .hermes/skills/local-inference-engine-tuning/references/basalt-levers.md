@@ -141,3 +141,108 @@ enabling it.
 - The n-gram table: Basalt loads it itself (`placed n-gram table 10.7GiB`), no flag needed.
 - Cold load through the supervisor is ~19-43 s including container start — budget the wait,
   and make any "wait for the load" path longer than that.
+
+## Building the Ada fork from source (sm_89, CUDA 13 from pip wheels)
+
+The CUDA toolkit wheels on PyPI changed name: use `nvidia-cuda-nvcc`, `nvidia-cuda-runtime`,
+`nvidia-cuda-crt`, `nvidia-cuda-cublas` — **without** the `-cu13` suffix, which now resolves
+only to a `0.0.1` stub. Pin **13.5.x** (e.g. `nvidia-cuda-nvcc==13.5.79`): with 13.4.92 the
+bundled `ptxas` rejects the PTX 9.5 that its own `cicc` emits (`Unsupported .version 9.5;
+current version is '9.4'`, even when called directly on the generated `.ptx`). Also install
+`nvidia-cuda-cccl`: the cccl headers live under the CUDA include dir and
+`find_package(CUDAToolkit)` fails on the missing `include/cccl` path without them.
+
+CMake then finds the **system** CUDA 12.4 headers/libs first and mixes them with 13.x headers
+(`use of enum 'cudaAtomicOperation' without previous declaration` coming from
+`/usr/include/cublas_api.h`). Point it explicitly at the wheel toolkit:
+
+```bash
+CH=/tmp/basaltcuda/lib/python3.12/site-packages/nvidia/cu13
+PATH=$CH/bin:$PATH CUDACXX=$CH/bin/nvcc cmake -S . -B build-ada \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 \
+  -DBASALT_MODELS="qwen4exp" -DCMAKE_CUDA_COMPILER=$CH/bin/nvcc \
+  -DCUDAToolkit_ROOT=$CH \
+  -DCUDA_cublas_LIBRARY=$CH/lib/libcublas.so \
+  -DCUDA_cublasLt_LIBRARY=$CH/lib/libcublasLt.so
+PATH=$CH/bin:$PATH cmake --build build-ada -j8
+```
+
+New builds link `libcudart.so.13`, `libcublas.so.13` and `libcublasLt.so.13` (`ldd bin/basalt`):
+copy them next to the old `.so.12` files in the directory mounted as the container's CUDA lib
+path; old binaries keep working off the `.12` set.
+
+`ptxas` for these kernels peaks above 1 GiB per process. Run from the agent terminal the build
+runs in a cgroup with `memory.max = 4 GiB` and is killed with `Terminated` (rc 143) even at
+`-j4`: launch it as a transient user unit with real memory instead, then poll its log:
+
+```bash
+systemd-run --user --unit=basalt-build --collect -p MemoryMax=32G /bin/bash -c \
+  'cd .../basalt-ada && PATH=$CH/bin:$PATH cmake --build build-ada -j8 > /tmp/build.log 2>&1; echo rc=$? >> /tmp/build.log'
+```
+
+## Comparing two engine builds on the same host (fair A/B)
+
+Keep the old binary as `bin/basalt.old-<commit>`, install the new one as `bin/basalt` (the
+container bind-mounts the repo at `/b`), then `docker restart basalt-<port>` **one** container
+so the other card keeps the old build for a live A/B. Verify what is running before measuring:
+
+- identical argv: `docker inspect <c> --format '{{join .Config.Cmd " "}}'` on both,
+- the restarted container really loads the new file: `docker exec <c> md5sum /b/bin/basalt`
+  vs `md5sum bin/basalt` on the host.
+
+Then warm up and alternate rounds old/new (≥3 each), comparing **prefill and decode separately**:
+a version can gain +15 % prefill with decode unchanged. Never compare one cold take after a
+restart with a warm incumbent — an idle 4090 sits at ~210 MHz and reads 30-40 % low on decode
+until the clocks ramp.
+
+## VRAM budget: what the ~8 GiB headroom does and does not buy
+
+Steady state at `--max-context 393216`, `--kv k8v4`, all experts resident: 16.2–16.4 GiB used of
+a 24.5 GiB 4090 (≈7.8 GiB free). Breakdown:
+
+| item | size |
+|---|---|
+| weights (`placed cuda0`) | 13.3 GiB (+0.9 GiB in host RAM) |
+| KV elastic pool, `k8v4` | 0.5–4.1 GiB (ceiling 393,216 cells ≈ 10.9 KiB/token) |
+| CUDA context/buffers | ~0.6 GiB |
+| n-gram table | 10.7 GiB in **host RAM** (RSS ~26 GB per process), not VRAM |
+
+Startup logs `9124 MiB of VRAM free with everything loaded`. A one-off reading near 21 GiB on a
+card serving a ~200k-token prompt is transient prompt buffers — it drops back when the request
+ends; not a leak. So ">16 GiB used" is the expected cost of resident experts + max context;
+never "fix" it by cutting quant or context (invariants).
+
+Headroom pays for capacity, not speed — with every expert resident, a single request is
+bandwidth-bound and extra VRAM adds no tok/s:
+
+- **More context:** model is native to 1,048,576 (`--max-context`, default 8,192). `k8v4`
+  ≈10.9 KiB/token → 1M ≈ 10.7 GiB KV, 13.3+10.7+0.6 > 24.5 GiB: does not fit. 524,288 with
+  `k8v4` ≈5.7 GiB fits (~19.6 GiB total). `--kv nvfp4` ≈7.0 KiB/token (doc: opt-in, not
+  measured on this model) → 1M ≈7.0 GiB, total ~20.9 GiB fits. Raising the window also means
+  raising catalog `ctx_size` (published = engine ctx − 16,384 reserve) or the gateway clamp
+  keeps using the old ceiling.
+- **Concurrency:** `--max-running N` (1..64, default 1) gives N continuous-batching slots on one
+  GPU; two full 393k conversations = 8.2 GiB KV → ~22.1 GiB total (tight but fits). Batch
+  windows are sized for N at start, so more costs more memory. `--spec` stays at the pack
+  default (6 for DFlash2 here).
+
+## Uncensoring lever: refusal-direction bank (`--ablate`)
+
+Basalt has no LoRA loading, so the llama.cpp adapter (`--lora`, e.g. the Heretic rank-2 LoRA) is
+not usable. Its equivalent is an engine flag: `--ablate FILE` loads a controlvector GGUF and
+projects the post-MoE residual stream away from it (`h ← h − (h·v)v`) on layers 1..last.
+Validation: `general.architecture = controlvector`, `controlvector.model_hint = qwen4exp` when
+present, tensors `direction.<layer>` as F32 of the model width (2048) for layers 1..last.
+
+A matching bank for the GSQ-RCO Qwen4 pack is `alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF`
+→ `qwen4-35b-a3b-cvec-nht.gguf` (0.3 MB, 39 tensors `direction.1..39`; its README reports
+refusals 96.9 % → 0 % on harmful-train, 81.7 % → 1.2 % on JailbreakBench, 0/32 harmless).
+
+The file must sit in the artifact's directory (the wrapper rewrites host paths there to
+`/models/<file>`). Enable: add `"ablate": "/abs/dir/qwen4-35b-a3b-cvec-nht.gguf"` to
+`server_overrides.ninfer` in catalog.json (snake_case keys render as `--kebab-case` flags),
+then `llm-server update` (regenerates config.yaml and restarts the router); the next request
+recreates the container. Verify in the container's startup line (`ablate=/models/...`) and the
+engine log (`refusal direction: site=stream_moe layers=1..39 steered=39 (unit directions)`).
+It changes model outputs (safety behaviour) and only loads when the flag is passed; revert by
+removing the key and running update + restart.

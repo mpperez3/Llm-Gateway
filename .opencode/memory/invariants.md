@@ -93,3 +93,8 @@ una regla, gana el código: repórtalo y propón corregir esta lista.
     se busca concurrencia. *Origen: 2026-09-04.*
 33. **Respuestas concisas.** El usuario pide resúmenes cortos; el detalle va a docs.
     *Origen: 2026-10-02 — "resume, sé conciso, tus respuestas son muy largas".*
+34. **Toda palanca de mejora (rapidez, calidad o contexto) del stack LLM se comunica SIEMPRE
+    al otro Hermes (poly-nas)** — por A2A o en `~/compartida/llm-stack-tips`. Es regla dura:
+    se hace en cada hallazgo, sin esperar a que lo pidan. *Origen: 2026-12-16 — "esta es una
+    regla dura para todas las palancas que encontremos de mejora de rapidez, calidad o
+    contexto. Se debe hacer siempre".*

@@ -77,3 +77,14 @@ loads).
 When a pack fails, state which of the three layers failed — download integrity, conversion,
 or kernel coverage — with the exact message. The three are fixed in completely different
 places, and conflating them burns the user's trust in every measurement that follows.
+
+## 5. Hardware-locked formats: check the runtime before downloading
+
+A new quant format on the Hub can be completely unusable here. Before pulling tens of GB,
+read the model card for the **required runtime** and hardware: e.g. `HINT4L` / `HINT8` packs
+(OpensourceWTF) are 4-bit/8-bit lookup-table formats whose kernels (`TurboNAX`, Zig) only run
+on the neural accelerators (NAX) of Apple M5 GPUs, served by `mlx-serve` + a CommunityServe
+plugin; they are text-only and there is no GGUF/CUDA conversion (search the Hub for `<name>
+gguf` to confirm). The same rule kills packs that need a specific engine fork or a different
+GPU family: confirm engine + hardware + input modalities from the card first; if it is locked
+to another platform, say so and stop — do not download.
