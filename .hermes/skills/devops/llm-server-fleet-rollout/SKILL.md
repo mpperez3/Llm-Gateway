@@ -99,6 +99,29 @@ host, not only the binary:
    `memory.current` tells whether a process owns it; if no process does, the host needs a reboot
    (not possible without sudo — hand it to the user).
 
+## Federation and client pins: how to verify
+
+- `llm-server federation status` shows the peer table (estado/ctx/modelos), counters
+  `derivadas / rechazadas por el peer / fallidas` and recent evaluations with reasons.
+  Per-event truth is in `api-requests.log`: `spill_routed`, `spill_rejected_by_peer`
+  (with `status`), `spill_failed` (with `error`). **Check timestamps before blaming the
+  mechanism**: rejections cluster in the windows when the peer was loading/restarting its
+  model (400/503/500) or mis-configured. A spilled request does not produce
+  `openai_chat_total` in the gateway log (only `spill_routed`), so its absence is not a
+  failure — confirm completion in the peer's journal (`s1 done pp=… tg=…`).
+- Peer config lives in `conf.json → federation.groups[].peers[]` (`models`, `context_length`,
+  `url`); the gateway re-reads it with a ~10 s TTL (no restart). `prefer` orders candidates;
+  non-preferred peers are used only when eligible. A peer exposed through an SSH tunnel
+  (`http://127.0.0.1:18050`) needs the tunnel alive: `ss -ltn | grep 18050`.
+- **A model the user did not ask for may be pinned in the Hermes client config, not in
+  llm-server.** In `~/.hermes/config.yaml`, `custom_providers[]` → `model:` is that provider's
+  default (pin), and `providers.*.default_model` is the gateway provider default. A
+  `Local (127.0.0.1:11435)` entry with `model: qwen3.8-27b-EXL3` makes that client load the
+  EXL3 27B even when the server serves something else; check there together with the catalog,
+  `router_warmup` and per-model `ttl` before blaming a warmup. Change the pin to the served id;
+  the gateway reads the YAML at start (`hermes gateway restart` from another shell — it cannot
+  restart from inside the gateway process).
+
 ## Pitfalls
 
 - **The repo checkout is not what runs** on local or `.41` (the installed copy under
