@@ -29,6 +29,10 @@ def test_buun_best_ranking():
     assert "engine buun" in best["MAX_CTX"]["update_cmd"]
 
 
+@pytest.mark.skipif(
+    not __import__("os").environ.get("LLM_SERVER_LIVE_BUUN_BENCH"),
+    reason="live EXL3 bench (hace peticiones reales a qwen3.8-27b-EXL3 por :11435); solo con LLM_SERVER_LIVE_BUUN_BENCH=1",
+)
 def test_buun_helper_bench_cli():
     import subprocess
     import sys
