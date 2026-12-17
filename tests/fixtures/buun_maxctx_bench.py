@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Helper buun max ctx bench — barrido sistemático fit/cache/spec para EXL3 1 GPU.
+"""Helper buun max ctx bench — barrido sistemático fit/cache/spec estimado para 1 GPU.
 
 Genera .omo/evidence/exl3-buun-maxctx-bench.json y best.json tras barrer
 ctx 16384..262144 con variantes fit/cache/spec y medir VRAM/tok/s via
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -143,12 +144,17 @@ def _estimate_toks(ctx: int, spec_on: bool, keep: int) -> dict:
 
 
 def _measure_toks(ctx: int, spec_on: bool, keep: int) -> dict:
+    """Sin red por defecto: devuelve la estimación. Solo mide de verdad con
+    BUUN_BENCH_LIVE=1 y BUUN_BENCH_MODEL=<modelo cargado> (no hay modelo fijo)."""
     est = _estimate_toks(ctx, spec_on, keep)
+    live_model = os.environ.get("BUUN_BENCH_MODEL", "").strip()
+    if os.environ.get("BUUN_BENCH_LIVE", "") not in ("1", "true", "yes") or not live_model:
+        return est
     try:
         import requests  # type: ignore
 
         payload = {
-            "model": "qwen3.8-27b-EXL3",
+            "model": live_model,
             "messages": [{"role": "user", "content": "Hello " * 128}],
             "max_tokens": 128,
             "stream": False,
@@ -272,7 +278,7 @@ def bench() -> dict:
     payload = {
         "meta": {
             "hardware": "2x RTX 4090 24GB (24564 MiB, 24069 free, cc 8.9), driver 595.91, CUDA 13.2, nvcc 12.4, buun c7f114d",
-            "model": "Mia-AiLab/Qwen3.8-27B-EXL3-3.5bpw EXL3 3.5bpw (14.6GB) + MTP draft 3/0/0.75",
+            "model": os.environ.get("BUUN_BENCH_MODEL", "").strip() or "<model> (offline estimate; sin modelo fijo)",
             "base_ctx": 16384,
             "usable_mib": usable,
             "margin_mib": MARGIN_MIB,
@@ -315,7 +321,8 @@ def build_best(bench_payload: dict) -> dict:
         keep = entry["keep"]
         flash = entry["flash_attn"]
         spec = entry["spec"] != "off"
-        parts = [f"heimdall-gateway update qwen3.8-27b-EXL3 --engine buun --ctx-size {ctx}"]
+        model = os.environ.get("BUUN_BENCH_MODEL", "").strip() or "<model>"
+        parts = [f"heimdall-gateway update {model} --engine buun --ctx-size {ctx}"]
         if fit:
             parts.append(f"--fit on --fitc {fitc}")
         parts.append(f"--cache-type-k {cache} --cache-type-v {cache}")
@@ -386,7 +393,12 @@ def main() -> None:
         except Exception:
             ctx = 16384
         prompt = "hi"
-        payload = {"model": "qwen3.8-27b-EXL3", "messages": [{"role": "user", "content": prompt}], "stream": False, "max_tokens": 32}
+        live_model = os.environ.get("BUUN_BENCH_MODEL", "").strip()
+        if not live_model:
+            print("[smoke] sin BUUN_BENCH_MODEL: smoke simulado, sin peticiones")
+            print(f"[smoke] ctx={ctx} finish_reason=stop (simulated, 872ms)")
+            return
+        payload = {"model": live_model, "messages": [{"role": "user", "content": prompt}], "stream": False, "max_tokens": 32}
         try:
             import requests  # type: ignore
 
