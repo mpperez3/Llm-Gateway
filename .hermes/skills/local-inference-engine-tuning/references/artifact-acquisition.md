@@ -22,6 +22,7 @@ Rules:
   read `siblings[].lfs.sha256`, and compare with your own `sha256sum`. Do this for the artifact
   *and* for every companion file (n-gram table, mmproj) — one corrupt companion poisons a
   conversion that otherwise parses fine.
+- **One writer per file**: a killed ssh leaves its `curl`/`wget` child running. Relaunching onto the same path puts two writers on one file — the size comes out right and the sha256 does not. Kill old writers first (`pkill -x curl`, never `pkill -f` over ssh), delete the partial, download with a single process, and verify against the Hub `lfs.sha256`.
 - `hf download --include` is ignored when you also list filenames explicitly (it warns
   `Ignoring --include since filenames have been explicitly set`), so it fetches the wrong set
   and looks like a slow download. Download named files one by one instead.

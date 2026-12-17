@@ -122,9 +122,23 @@ host, not only the binary:
 - **A code sync is not a config rollout.** `llamacpp_stack/` can be identical on every host while
   each host's `catalog.json` renders different flags: local may run `kv nvfp4`, `max_context
   1048576`, `max_running 2`, `kv_resident 131072`, `ple_io ram`, `ablate`, `ctx_size 1032192` while
-  `.41` still renders `kv k8v4`, `max_context 393216`, one slot. After any "deploy everything", list
-  the override keys + `ctx_size` per host (see `llm-server-remote-deploy` for `.41`) and say which
-  levers are still local-only instead of claiming parity.
+  a remote still renders `kv k8v4`/`kv int8`, a smaller `max_context` and no `kv_resident`. After any
+  "deploy everything", list the override keys + `ctx_size` per host (see `llm-server-remote-deploy`
+  for `.41`) and say which levers are still local-only instead of claiming parity. Partial
+  replication leaves a host at a lower ceiling: with `--kv int8` and no `kv-resident` a 24 GB card
+  stopped at ~262k while local ran 1M with `--kv nvfp4 --kv-resident 131072`; the same full recipe
+  (including `kv-resident`) also worked on the 3090 once Basalt-Ampere was installed there.
+- **The rig (`.50`, 7×3090) runs Basalt too, via `dunkman/Basalt-Ampere` (sm_86 fork) in
+  `~/llm-tests/basalt-ampere`**; its `~/.local/bin/ninfer-server` dispatches `*.basalt` to
+  `basalt serve` (venv + `serve/` from the release tarball) and leaves NInfer for the rest. On that
+  host `llm-server update` prints `Could not restart llamaswap: Unit llamaswap.service not found`
+  and can leave the router stopped: ignore it and run `systemctl --user restart
+  llm-server-manager llm-server-router`, then verify `is-active` + the engine startup line.
+- **Renaming a model in a host's catalog breaks federation peers that still name the old id.**
+  When `.50` changed `Qwen4-35B-A3B-UD-IQ4_XS` → `Qwen4-35B-A3B-Basalt`, the local conf's
+  `federation.groups[].peers[]` still listed the old name and `context_length 263168`. Update
+  `models` and `context_length` in the peer entry, wait ~10 s (config ttl, no restart), and confirm
+  with `llm-server federation status` that the peer appears as `responde` with the new ctx.
 - **An engine fork's serve layer is at the tag, not in the binary.** Missing pieces show up as
   `basalt serve: error: /b/.venv/bin/python did not run serve/doctor.py (exit code 1)` (no `.venv`
   or stale `serve/`) or `/b/uv.lock cannot be read` (repo tree isn't at the built tag). Ship

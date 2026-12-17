@@ -3,20 +3,64 @@
 Same method every row: engine `timings`, cold cache forced with a per-request nonce, 3
 repetitions, medians with ranges, ~80k-token prompt unless stated.
 
-## Hardware requirement: Ada or Blackwell, never Ampere
+## Compute requirements: upstream is sm_120, Basalt-Ada is sm_89, and there IS an sm_86 fork
 
-The Qwen4 expert path is FP8 MMA (`fp8_tma`, `model_qwen4exp_hc_fp8_mix`) and `ptxas` refuses it
-below sm_89: `Feature 'mma with FP8 floating point type' requires .target sm_89 or higher`. The
-project's `cmake/target_arch.cmake` says the same structurally — it accepts only `89|120|121` and
-`FATAL_ERROR`s on anything else — so a 3090 (sm_86) can neither run nor build Basalt, whatever
-flags you pass. Check before promising the engine on a host:
+Upstream Basalt targets Blackwell (sm_120/sm_121); Basalt-Ada is the sm_89 fork. In both trees
+Qwen4's expert path is FP8 MMA (`fp8_tma`, `model_qwen4exp_hc_fp8_mix`) and `ptxas` refuses it
+below sm_89: `Feature 'mma with FP8 floating point type' requires .target sm_89 or higher`; the
+Ada tree's `cmake/target_arch.cmake` accepts only `89|120|121`. That is a property of those two
+trees, NOT of the GPU: **`dunkman/Basalt-Ampere` is a standalone sm_86 fork** (v0.7.2-ampere.1,
+rebased on Basalt-Ada v0.7.2-ada.6) with a prebuilt linux-x64 tarball that runs Qwen4-35B-A3B on
+RTX 3090s; `alesha-pro/Strata` is another sm_86 fork. Search GitHub for `<engine> sm_86 <gpu> fork`
+before telling the user a 30-series card cannot run the engine. Check a binary's archs with
+`cuobjdump --list-elf bin/basalt | grep -oE 'sm_[0-9]+' | sort -u`.
 
-```bash
-cuobjdump --list-elf bin/basalt | grep -oE 'sm_[0-9]+' | sort -u   # one sm_89 = Ada only
-```
+### Basalt-Ampere on RTX 3090 (sm_86): the working recipe
 
-A single `sm_89` line means every card in the fleet must be Ada or newer; there is no fallback
-expert path to switch on.
+- **Engine**: unpack the release tarball `v0.7.2-ampere.1` into `~/llm-tests/basalt-ampere`,
+  then `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt` (numpy, jinja2,
+  pyyaml, pillow, regex, tqdm, pypdf, psutil). Needs glibc >= 2.38 (Ubuntu 24.04+), CUDA 13 libs
+  on `LD_LIBRARY_PATH` (`libcublas.so.13`, `libcublasLt.so.13`, `libcudart.so.13`), driver R580+.
+  `serve` contract: `basalt serve MODEL.basalt [--python PY] [server args]`; server flags
+  (`--alias`, `--max-running`, `--vision`, `--fit-max-tokens`, `--answer-room`,
+  `--reasoning-budget-tokens`, `--thinking-loop-tokens`) and engine flags (`--max-context`,
+  `--kv`, `--kv-resident N`, `--spec`, `--drafter`, `--ple-io`, `--resident-experts`) go on the
+  same command line.
+- **Wrapper**: dispatch `*.basalt` artifacts to `<root>/bin/basalt serve <pack> --python
+  <root>/.venv/bin/python --host 0.0.0.0 --port $PORT --alias <model-id> <flags>` (the llama-swap
+  wrapper consumes `--model-id/--alias` into `--alias`); leave other artifacts on the old engine.
+  `CUDA_VISIBLE_DEVICES` pins the card, so the in-process GPU index is 0.
+- **Pack**: convert the GGUF (shard1 + the ngram Q8_0 as a `-00002-of-00002` symlink; verify both
+  against the Hub `lfs.sha256`) with that tree's `tools/convert/convert.py --gguf <shard1> --mmproj
+  <mmproj-BF16.gguf> --compat-bf16 --name ... --out pack.basalt --force` (~70 s for 38 GiB on 32
+  cores). `--compat-bf16` emits the `hc8` section (int8 hyper-connections) sm_86 needs. Packs that
+  ship `hc_fp8` (official NVFP4/MXFP8 packs) abort in prefill with `fp8_a8_gemm requires sm_89 or
+  higher`; only GGUF-converted (hc8) packs work.
+- **Drafter**: do NOT use `tools/convert/mtp_fetch.py` for Qwen4 — its REPO is
+  `Qwen/Qwen3.8-Flash-Next` and the MTP tensors come out 320×10240 instead of Qwen4's 256×8192,
+  failing at load with `mtp: no 8-bit copy of attn_hyper_connection.input_mix_weight_down.weight`.
+  Attach RadixArk's DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2`, ~790 MB) to the converted pack:
+  `convert.py --drafter <dir> --into pack.basalt --undo-dir <dir>`; the block drafter is then the
+  default (or name it `--drafter dflash2`).
+- **Flags that worked on a 3090 (24 GB)** — the same recipe as Ada: `--max-context 1048576 --kv
+  nvfp4 --kv-resident 131072 --max-running 1 --spec 8 --vision dynamic --resident-experts
+  --fit-max-tokens --answer-room auto --reasoning-budget-tokens 8192 --ple-io ram`, published
+  `ctx_size 1032192`. Startup: `loaded 34.2GiB 89-99s cuda0=13.0GiB ram=0.9GiB n-gram
+  table=20.3GiB`, `kv 0.8/2.3GiB cuda0 elastic slots=1 ceiling=1048576`, VRAM GPU0 19-21 GiB.
+  `--kv nvfp4 --kv-resident` works on sm_86 — do not assume the Ada KV dtype is Ada-only.
+- **`--ple-io ram` is mandatory here**: with `direct` (ngram rows from SSD) decode read 71 t/s;
+  with `ram` 214-234 t/s on high-acceptance prompts and 80-113 t/s on real prose, prefill
+  2.5-3.1k t/s (vs 11.7k on a 4090). Cost: 20.3 GiB of host RAM for the table.
+- **`--max-running 2` + DFlash2 fails to load on the 3090**: `dflash2: the weights do not fit on
+  the device`; keep `max_running 1` there (the 4090 runs 2 slots with its MTP drafter).
+- **Capacity proof**: a 298,354-token prompt through the router answered `finish=stop` (prefill
+  2,528 t/s, 118 s); a real 378,715-token prompt prefilled 2,479 t/s and decoded 113 t/s at
+  `acc=80 %`. `/v1/models` publishes 1,032,192.
+- **Stale-RAM hosts**: with `MemAvailable` under 1 GiB and no process RSS behind it, the engine
+  stops at `RAM ran out loading (N MiB free)`; that host needs a reboot, not a flag.
+- **Where the doc leads you astray**: the Ampere README benchmark recipe is 65K context with
+  `--kv int8`, and following only that caps a 24 GB card at ~262k. `--kv int8` + VRAM-only KV
+  is the limit there; `nvfp4 + kv-resident` is what unlocks 1M on the same 3090.
 
 ## Current production config (the baseline to beat)
 
