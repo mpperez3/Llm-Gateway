@@ -24,6 +24,7 @@ Two engines on the same card, same quant, and what separates them: same file, la
 Running a second engine next to the incumbent through the supervisor — wrapper dispatch, per-request engine choice, client↔engine format compatibility, real-conversation validation: `references/multi-engine-publish.md`.
 Picking the engine from the request log instead of the tok/s table: `references/workload-profile-from-logs.md`.
 Reproducing a reported repetition loop before prescribing sampling changes: `scripts/loop_probe.py`.
+Curva de decode vs tamaño de prompt (protocolo sin autoengaño): `scripts/ctx_curve.py` y la sección "Context sweep: decode vs prompt size".
 Getting a 20-50 GB pack (download verification, existing community conversions, converting a
 foreign GGUF, kernel type coverage): `references/artifact-acquisition.md`.
 A cold load that answers `503 … the first request owns the load` makes clients switch model —
@@ -40,6 +41,7 @@ wait for the load instead, and test that honestly: `references/cold-load-waits.m
 7. **During a maintenance window the public model keeps ONE card and the other stays free for your tests.** The user states this when the work starts and repeats it if both cards end up busy ("tienes una gpu para ti y pruebas"): unloading the public model to seat an experiment on the second card is the mistake to avoid.
 8. **Every lever found — speed, quality or context — is pushed to poly-nas, always.** It is a hard rule from the user: send it through the `llm-stack-tips-a2a` workflow (A2A message, or its `~/compartida/llm-stack-tips` KB by SSH when A2A times out). Do it before reporting the result, without waiting to be asked.
 9. **Every test reports context and speed before → after.** State `ctx` before and after and tok/s before and after in the same message as the verdict — C1 decode and aggregate throughput with N simultaneous requests (wall time + aggregate tok/s). No ctx/speed pair, no complete report — hard rule from the user (`.opencode/memory/invariants.md`).
+10. **Lo que funcione aquí se despliega allí.** When a code fix or catalog lever is verified on the local GPU host, deploy it in the same task to the other hosts that can run it (`.41` for Basalt; the 3090 rig stays on NInfer because Basalt-Ada is sm_89): sync code, apply the catalog overrides (`kv`, `kv_resident`, `max_running`, `max_context`, `ctx_size`, `ple_io`, `ablate`, `reasoning_budget_tokens`), `llm-server update` + restart manager/router, and verify. A deploy that copies only code without the config levers is not a deploy; say which host cannot run it and why.
 
 ## Procedure
 
@@ -49,7 +51,7 @@ wait for the load instead, and test that honestly: `references/cold-load-waits.m
 4. **Free the test GPU through configuration, not by killing processes.** Disable replicas/spillover in the settings file, regenerate, restart the supervisor. Killing a container only invites the supervisor to recreate it on the GPU you just cleared.
 5. **Snapshot every config file you are about to touch** (runtime config, settings, catalog) into the project's history directory before the service bounce.
 6. **Test in an unregistered container on its own port.** Do not add the model to the supervisor's catalog to try it: the render/reload path unloads every other model. Register it only after the config is settled.
-7. **Benchmark with the project's real prompts**, ≥1024 output tokens, thinking on when the template defaults to it. Parse the response `timings` (`prompt_n`, `prompt_per_second`, `predicted_per_second`, `draft_n`, `draft_n_accepted`, `cache_n`) and sample `nvidia-smi` VRAM from a thread. Report decode, prefill, acceptance and peak VRAM per workload — one tok/s number hides which stage improved. **Take prefill from `prompt_per_second`, never from wall-clock TTFT**: TTFT carries stream setup and the first token and read 5.9k where the engine reported 10.1k. **Force a cache miss on every measured request** by prefixing a unique nonce, or repetitions 2..N hit the prefix cache and report 276k tok/s of "prefill". Alternate the engines A/B/A/B across repetitions so clock drift cannot favour one, and capture `clocks.sm`, `power.draw` and temperature during the run so the conditions are provable. **Warm up before measuring after any engine or container (re)start**: an idle GPU sits at ~210 MHz and the first measured rounds read 30-40 % low on decode (150 vs 230 t/s on the same card); discard one generation, then take the median of interleaved A/B rounds.
+7. **Benchmark with the project's real prompts**, ≥1024 output tokens, thinking on when the template defaults to it. For a **context-length sweep** (decode tok/s at N tokens of prompt) use the narrower protocol below in "Context sweep pitfalls" and `scripts/ctx_curve.py`. Parse the response `timings` (`prompt_n`, `prompt_per_second`, `predicted_per_second`, `draft_n`, `draft_n_accepted`, `cache_n`) and sample `nvidia-smi` VRAM from a thread. Report decode, prefill, acceptance and peak VRAM per workload — one tok/s number hides which stage improved. **Take prefill from `prompt_per_second`, never from wall-clock TTFT**: TTFT carries stream setup and the first token and read 5.9k where the engine reported 10.1k. **Force a cache miss on every measured request** by prefixing a unique nonce, or repetitions 2..N hit the prefix cache and report 276k tok/s of "prefill". Alternate the engines A/B/A/B across repetitions so clock drift cannot favour one, and capture `clocks.sm`, `power.draw` and temperature during the run so the conditions are provable. **Warm up before measuring after any engine or container (re)start**: an idle GPU sits at ~210 MHz and the first measured rounds read 30-40 % low on decode (150 vs 230 t/s on the same card); discard one generation, then take the median of interleaved A/B rounds.
 8. **Sweep one knob per load and log the nulls.** A rejected knob is a result: it stops the next session from retrying it.
 9. **Ladder numeric knobs until they stop changing anything.** Then check the reported allocations (free VRAM, workspace size) to tell "better" from "silently capped".
 10. **Validate the winner through the real wrapper/supervisor invocation**, not the hand-built command: same argv the supervisor would produce, same path rewriting, then one chat + one image request. A config that only works when typed by hand is not finished. Before any service bounce, render the catalog entry offline — import the project's own command builder, build the model object from the entry JSON and print the argv — so a host-only path or a boolean rendered as a string is caught without touching the live config.
@@ -93,3 +95,43 @@ wait for the load instead, and test that honestly: `references/cold-load-waits.m
 - **Request-format fixes belong to every entry point, and one of them is duplicated.** A client error like `request format rejected: … Unexpected reasoning effort medium` means a field the engine's template refuses reached it: remap it for that family (nothing else) in the policy gateway and in the router guard, because they are separate processes. The guard is defined in both `cli/gateway.py` and `_cli_impl.py` and the CLI dispatches to the latter — verify with a log event emitted by the new code, not with the diff. A fix on one port leaves the client silently falling back to another model. **The same field arrives in three shapes** — flat `reasoning_effort`, `reasoning.effort`, and inside `chat_template_kwargs` — so cover all three or the next client version reopens the bug. Close the loop with the *client*: an agent caches a per-session model/provider override and will keep reporting a failure the server no longer produces; ask it to retry and quote the exact payload before patching the server again.
 - **Never pin a model to a card in the catalog.** The renderer already publishes a route variant per card and the gateway picks the free one; a hard `gpu` defeats placement and makes "one model per GPU" look like a design instead of a pin. Two packs of ~20-24 GiB cannot share a 24 GiB card, so the per-card split is physics; the idle TTL is what frees a card again.
 - **Spare VRAM does not accelerate a single request; it buys context or concurrency.** With every expert resident, decode is bandwidth-bound and extra memory adds no tok/s. Headroom pays for a larger `--max-context` (usually behind a cheaper KV dtype: `nvfp4` ≈7.0 KiB/token vs `int8` 11.8, `k8v4` ≈10.9) or for `--max-running N` slots (continuous batching; batch windows are sized for N at start). Do not offer free VRAM as a speed lever. When asked why the card reads >16 GiB, quote the breakdown: weights + KV per token + CUDA buffers; the n-gram table is host RAM, not VRAM. Numbers and flags: `references/basalt-levers.md`.
+
+## Context sweep: decode vs prompt size (protocol)
+
+Barring `max_context` por una cifra aislada de tok/s es la forma más rápida de recortar
+contexto sin motivo. Dos confusores dominan la señal:
+
+- **La aceptación del drafter depende del texto, no del contexto.** Mismo motor y mismo
+  contexto: prosa con `acc≈50-60 %` leyó 65 t/s a 1M, una lista numerada
+  ("output the integers 1 to 60 separated by single spaces") con `acc≈100 %` leyó 314 t/s.
+  Usa UNA plantilla de prompt en todos los puntos de la curva y anota `acc`/`dl` del log del
+  motor junto a cada punto. Nunca compares tok/s entre prompts distintos.
+- **Otras peticiones comparten la GPU.** Con `--max-running N`, un request en otro slot del
+  mismo motor hunde tu decode 2-4× (medido 94 vs 366 t/s a 780k). Sondea `GET /slots` cada
+  ~100 ms mientras corre tu petición y acepta el punto solo si `is_processing` no pasó de 1
+  en la ventana de decode y la cola fue <1 s (`elapsed − (prompt_ms+predicted_ms)/1000`).
+  Si solapa, repite (o mide en mantenimiento).
+- **Una respuesta de 2-30 tokens no es una medida de velocidad.** `predicted_per_second`
+  sobre una sola ventana de draft es ruido. Fuerza ≥64-80 tokens de salida (`max_tokens` 80,
+  prompt de lista) y lee `usage.prompt_tokens`, `timings.prompt_per_second`,
+  `timings.predicted_per_second`.
+- Mide contra el **puerto directo del motor**: el gateway recorta `max_tokens` en prompts
+  enormes (su estimador chars/3.6 + 5 % + 8.192 + 1.024 deja `budget: 1` y responde 1 token
+  con `finish=length`).
+- Busca un escalón, no una resta: un descenso gradual de ~30-35 % de 65k a 1M no es una
+  caída abrupta. Con `scripts/ctx_curve.py` o este protocolo, la curva medida en 4090 con
+  Qwen4 GSQ-RCO IQ3_XXS (`--kv nvfp4 --kv-resident 131072 --max-running 2`, 80 tokens,
+  1 slot, sin solape) fue: 15,9k 467 · 65k 475 · 130k 410 · 260k 412 · 390k 390 ·
+  520k 365 · 650k 377 · 780k 339 · 911k 348 · 1.016k 314 tok/s; prefill 11,7k→8,5k tok/s
+  (TTFT ~120 s a 1M).  El 262.144 que se puso un día por un "65 tok/s a 1M" se revirtió al
+  probar que ese número venía de una respuesta de 2 tokens en prosa.
+- **Actualizar el binario Basalt en otro host exige el árbol y el venv de su tag.** `basalt
+  serve` ejecuta Python del árbol y `.venv`; un binario nuevo con árbol viejo falla con
+  `did not run serve/doctor.py` y luego `/b/uv.lock cannot be read`. Sincroniza
+  `git archive <tag> | ssh host 'tar -x -C ~/llm-tests/basalt-ada'`, copia `bin/basalt`,
+  `.venv`, `serve/` y las libs CUDA 13 (`libcublas.so.13`, `libcublasLt.so.13`,
+  `libcudart.so.13`) junto a las `.so.12`; el wrapper monta el root en `/b`, `cuda12libs` en
+  `/cuda12` y `~/.local/share/uv/python` en `/home/martin/...` (el symlink absoluto de
+  `.venv/bin/python` se resuelve dentro del contenedor, no en el host). Copia también los
+  ficheros pasados por flag (`cvec-nht.gguf` para `--ablate`). Verifica el arranque con
+  `grep 'qwen4  ctx='` en el log del contenedor y una request real.

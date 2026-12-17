@@ -1,7 +1,7 @@
 ---
 memory_file: events
 version: 1
-updated: 2026-12-16
+updated: 2026-12-17
 load: on_demand
 scope: repo
 ---
@@ -14,6 +14,8 @@ Este fichero es un log, no un documento: se añade, no se reescribe. Mantener �
 al pasar de ahí, mover las más antiguas a `events-<año>.md`.
 
 ## 2026-12
+
+- **2026-12-17 (Basalt-Ampere en el rig .50; Qwen4 GSQ-RCO IQ3_XXS sustituye a NInfer)** · Motor `dunkman/Basalt-Ampere` v0.7.2-ampere.1 (fork sm_86) nativo en `~/llm-tests/basalt-ampere` (tarball de release + `.venv` con requirements). El wrapper `~/.local/bin/ninfer-server` despacha `*.basalt` a `basalt serve` y deja NInfer para el resto (backup `ninfer-server.bak-pre-basalt`). Pack convertido **en el rig** desde el GGUF de ISTA-DASLab Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS (shard1 + ngram Q8_0 verificados contra sha256 de HF) con `--compat-bf16` (hc8, obligatorio en sm_86) + `--mmproj` BF16; el MTP de `mtp_fetch.py` NO vale (descarga Qwen3.8-Flash-Next, 320×10240 ≠ 256×8192 de Qwen4 → `mtp: no 8-bit copy of attn_hyper_connection...`), así que se injertó DFlash2 de RadixArk (790 MB) con `--drafter ... --into`. `--ple-io ram` obligatorio: con `direct` prefill 2,3k / decode 71 t/s; con `ram` (tabla n-gram 20,3 GiB en RAM) prefill 3,1k / decode **208-234 t/s**. Catálogo rig: `Qwen4-35B-A3B-Basalt` (retirado `Qwen4-35B-A3B-UD-IQ4_XS` NInfer), `ctx_size 245760`, `max_context 262144`, kv int8, spec 8, vision dynamic, max_running 1; `api_ctx_factor 0.5→1.0`. Carga: 34,2 GiB en 99 s (cuda0 13,0 + ram 0,9 + n-gram 20,3 GiB); VRAM GPU0 18,9/24,5 GiB. **Antes** NInfer: ctx 263.168, decode ~227-267 t/s. **Después** Basalt-Ampere: ctx motor 262.144 / publicado 245.760, decode 208-234 t/s. Federación local: peer rig → `Qwen4-35B-A3B-Basalt` / 245.760, ada41 → 1.032.192; ya derivó 1 petición (10:27, 144,3k tok).
 
 - **2026-12-16 (curva decode vs contexto, protocolo limpio; max_context se queda en 1.048.576)** · Medido con 1 slot, mismo prompt sintético (aceptación 100 %), 80 tokens de salida, thinking off y verificando en `/slots` que no hay otra petición durante el decode (si la hay se repite). Decode tok/s: 1.988→318; 15.891→467; 65.081→475; 130.161→410; 260.318→412; 390.478→390; 520.636→365; 650.793→377; 780.950→339; 911.108→348; 1.015.870→314. Prefill 11,7k→8,5k tok/s (TTFT 120 s a 1M). No hay caída abrupta: la curva baja ~34 % de forma gradual de 65k a 1M. Los valores contradictorios previos (65 tok/s a 1M, 4,6 tok/s) eran artefactos: 65 salió de una respuesta de 2 tokens y de aceptación de drafter ~60 % (prosa) frente a 100 % (lista 1..60); 4,6 fue solape con tráfico real (2 slots en la misma GPU). Se revierte el 262.144 que se había puesto por error y quedan local y .41 en `max_context=1048576`, `ctx_size=1032192`.
 

@@ -20,13 +20,27 @@ expert path to switch on.
 
 ## Current production config (the baseline to beat)
 
-GSQ-RCO IQ3_XXS pack (3.25 bpw per tensor, 13.3 GiB of weights), `--max-context 393216`,
-`--kv k8v4`, `--spec 6`, vision dynamic, `--fit-max-tokens`, `--answer-room auto`. Published
-`ctx_size` 376,832. Verified after promotion through the public gateway: 80k tokens → prefill
-9,758 / decode 238 t/s; 339k-token single document → 251.5 t/s with the needle found; vision
-transcribed a generated table and the computed mean was correct; 0/4 repetition loops across
-prose, code, JSON and chain-of-thought. Weights occupy 14.8 GB of the card, which is what
-makes the larger window possible at all.
+GSQ-RCO IQ3_XXS pack (3.25 bpw per tensor, 13.3 GiB of weights), `--max-context 1048576`,
+`--kv nvfp4 --kv-resident 131072 --max-running 2`, `--spec 6`, vision dynamic,
+`--fit-max-tokens`, `--answer-room auto`, `--ple-io ram`, `--ablate cvec-nht.gguf`. Published
+`ctx_size` 1,032,192 (= engine context − 16,384 draft reserve). Startup: `kv 0.8/4.5GiB cuda0
+elastic slots=2 ceiling=2097152`, ~17.1→18.4 GiB VRAM of 24.5 with a 1M prompt, host RAM per
+engine 40.6→46 GiB.
+
+Earlier baseline (kept for A/B): `--max-context 393216 --kv k8v4 --spec 6`, published
+`ctx_size` 376,832 → 80k tokens prefill 9,758 / decode 238 t/s; 339k-token single document
+251.5 t/s with the needle found; vision transcribed a generated table and the computed mean
+was correct; 0/4 repetition loops across prose, code, JSON and chain-of-thought. `k8v4` was
+the ceiling because 10.9-11.8 KiB/token × 393k ≈ 4.4 GiB ate the whole ~4.5 GiB VRAM KV
+budget; with `nvfp4` (7.0 KiB/token) + `kv-resident` the native 1,048,576 fits. The binary
+before v0.7.3-ada.5 refuses the combination — its `--help` says `--kv nvfp4 … one card, not
+with --kv-resident` — so a host on that build cannot run 1M. Qwen4-35B-A3B's native context
+is 1,048,576 (engine doc, Architecture); a "~300K" ceiling belongs to a config, not the
+model — when explaining a ceiling say which of the three it is: model native, engine
+version, or VRAM/config. Hermes clients auto-detect the published window from `/v1/models`
+`context_length` (custom provider, no pin): their `~/.hermes/cache/endpoint_model_metadata.json`
+shows the value after the next probe; already-open sessions keep the old context until a new
+session or model switch.
 
 ## Speculative decoding (`--spec N`)
 
@@ -251,7 +265,6 @@ port answered `finish=stop`:
 |---|---|
 | prompt tokens (usage) | 1,023,534 |
 | prefill | 8,196 t/s (124.9 s); repeat 8,390 t/s (122.0 s) |
-| decode at 1.02M ctx | 65.4 t/s (30 tokens) vs ~220-273 t/s at short ctx |
 | VRAM per card | 17.1 / 18.4 GiB of 24.5 (`kv 0.8/4.5GiB cuda0 elastic slots=2 ceiling=2097152`) |
 | host RAM per engine process | 40.6 → 46 GiB (KV beyond kv-resident sits in RAM) |
 
@@ -260,6 +273,31 @@ Build the stress prompt by repeating generated words and read the real token cou
 gateway's 3.6). Set `chat_template_kwargs.enable_thinking=false` to test the window without
 thinking tokens, and `cache_prompt=true` if a repeat should reuse the prefix — a direct request
 without it re-prefilled the whole 1M in 122 s (`cached_tokens: 0`).
+
+Decode speed vs prompt size, measured with ONE prompt template in every point (list 1..60,
+`acc≈100 %`), 80 output tokens, thinking off, 1 slot, polling `/slots` every 100 ms and
+repeating any point where another slot was processing during decode (so acceptance and GPU
+contention cannot masquerade as a context effect):
+
+| prompt tokens | prefill tok/s | decode tok/s |
+|---|---:|---:|
+| 15,891 | 11,498 | 467 |
+| 65,081 | 11,731 | 475 |
+| 130,161 | 11,246 | 410 |
+| 260,318 | 10,254 | 412 |
+| 390,478 | 10,500 | 390 |
+| 520,636 | 10,012 | 365 |
+| 650,793 | 9,465 | 377 |
+| 780,950 | 8,926 | 339 |
+| 911,108 | 8,737 | 348 |
+| 1,015,870 | 8,455 | 314 |
+
+No cliff: decode falls ~34 % smoothly from 65k to 1M and 1M still reads ~314 tok/s (TTFT ~120 s
+is the 1M prefill). Two earlier figures were artefacts, not context: "65.4 tok/s at 1.02M" was
+a 30-token prose answer with `acc=60 % dl=1.9` (and a first test with a 2-token answer read 69
+t/s), and "4.6 tok/s at 1.015M" overlapped three other requests in the other slot of the same
+gPU. Prose at short context reads ~195 t/s vs ~475 for the list prompt with the same flags —
+acceptance, not context. Do not lower `max_context` from a single point; check for a step.
 
 **The gateway caps usable context far below the published window.** `estimate_prompt_tokens`
 counts `chars / 3.6` (`CHARS_PER_TOKEN`), and the max_tokens clamp subtracts
