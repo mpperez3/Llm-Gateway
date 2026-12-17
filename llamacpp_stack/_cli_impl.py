@@ -19974,6 +19974,51 @@ def start_ctx_metadata_server(args):
                         log_api_event("federation_evaluated", {
                             **_dec.as_event(), "model": model_name, "mode": _fed_cfg.get("mode"),
                             "load": _inflight, "router_load": _router_load})
+                    # Failover por salud: si el modelo local no está cargado (frío o recargando) y
+                    # un peer ya lo tiene cargado, derivar allí en vez de esperar la carga o 503.
+                    if (
+                        _dec is not None
+                        and not _dec.peer
+                        and str(_fed_cfg.get("mode")) == "on"
+                        and _fed.forward_chat is not None
+                        and _fed.group_for_model(_fed_cfg, model_name) is not None
+                    ):
+                        try:
+                            _loaded_local = get_loaded_model_ids(client_host, int(args.public_port))
+                            _local_ready = bool(
+                                model_name in _loaded_local
+                                or any(str(_x).startswith(model_name + "__") for _x in _loaded_local)
+                            )
+                        except Exception:
+                            _local_ready = True
+                        if not _local_ready:
+                            try:
+                                _fo = _fed.failover_decision(_fed_cfg, model_name, payload)
+                            except Exception:
+                                _fo = None
+                            if _fo is not None:
+                                log_api_event("federation_evaluated", {
+                                    **_fo.as_event(), "model": model_name, "mode": _fed_cfg.get("mode"),
+                                    "failover": True,
+                                })
+                            if _fo is not None and _fo.peer:
+                                _dec = _fo
+                                # Mientras el peer responde, recalentamos el modelo local en segundo
+                                # plano: si no, el nodo local se quedaría frío para siempre.
+                                try:
+                                    import threading as _fo_threading
+                                    _fo_threading.Thread(
+                                        target=warm_route_via_llamaswap,
+                                        args=(model_name, client_host, int(args.public_port)),
+                                        kwargs={"timeout": 240.0},
+                                        daemon=True,
+                                        name=f"failover-warm-{model_name[:24]}",
+                                    ).start()
+                                    log_api_event("federation_failover_warm_started", {
+                                        "model": model_name, "peer": _fo.peer,
+                                    })
+                                except Exception:
+                                    pass
                     if _dec is not None and _dec.peer:
                         log_api_event("spill_would_route", {**_dec.as_event(), "model": model_name})
                     # Modo `on`: aquí es donde la petición se va al peer de verdad.

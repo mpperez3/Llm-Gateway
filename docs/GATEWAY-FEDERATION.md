@@ -217,3 +217,27 @@ petición concreta cruzó o no el `high_water`.
 - Derivar un stream ya iniciado: el cliente no puede reanudar y paga doble.
 - Derivar entre motores/cuantizaciones sin declararlo: cambia la respuesta sin avisar.
 - Medir la carga por CPU del host en vez de por cola del motor: la primera no predice la segunda.
+
+## Failover por salud (el modelo local no está cargado)
+
+Regla añadida el 2026-12-17: si el modelo local está **frío o cargando** (no aparece como
+`status.value == "loaded"` en el `/v1/models` de llama-swap) y existe un peer del grupo de
+federación que **ya lo tiene cargado**, la petición se deriva a ese peer en lugar de esperar la
+carga local (40-100 s, que rompe el watchdog de 60 s de los clientes) o recibir un 503.
+
+- `federation.probe_peer` guarda ahora `loaded` (ids con `status.value == "loaded"`).
+- `federation.failover_decision(cfg, model, payload)` elige el peer caliente (respeta contexto y
+  lista de modelos; ignora umbrales de carga y el tope `max_prompt_tokens_to_spill`).
+- El gateway, tras la evaluación normal (`evaluate_request`, por carga), comprueba
+  `get_loaded_model_ids(host, public_port)`; si el modelo local no está cargado y la evaluación
+  normal no derivó, usa `failover_decision` (evento `federation_evaluated` con
+  `"failover": true, "reason": "local_not_loaded"`) y reutiliza el mismo camino de spill
+  (`spill_routed`).
+- Tras derivar, un hilo lanza `warm_route_via_llamaswap(modelo)` para recargar el modelo local en
+  segundo plano (evento `federation_failover_warm_started`) mientras el peer atiende.
+- No aplica a modelos fuera de los grupos de federación; un peer frío (`unloaded`) nunca se elige.
+
+Probado en vivo (2026-12-17 11:07 UTC): con los contenedores locales parados, una petición a
+`Qwen4-35B-A3B-Basalt` por `:11435` salió `local_not_loaded` → `rig` y el hilo de recalentado
+levantó el contenedor local en ~40 s. Tests: `tests/test_federation_failover.py`.
+

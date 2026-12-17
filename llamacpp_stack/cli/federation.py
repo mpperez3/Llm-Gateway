@@ -135,7 +135,7 @@ def probe_peer(url: str, *, timeout_s: float = 1.5, ttl_s: float = 5.0) -> dict[
     if cached and now - cached[0] < ttl_s:
         return cached[1]
 
-    info: dict[str, Any] = {"ok": False, "context_length": None, "models": []}
+    info: dict[str, Any] = {"ok": False, "context_length": None, "models": [], "loaded": []}
     try:
         req = urllib.request.Request(f"{key}/v1/models")
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
@@ -143,6 +143,15 @@ def probe_peer(url: str, *, timeout_s: float = 1.5, ttl_s: float = 5.0) -> dict[
         models = data.get("data") or []
         info["ok"] = True
         info["models"] = [m.get("id") for m in models if isinstance(m, dict)]
+        loaded = []
+        for m in models:
+            if not isinstance(m, dict) or not m.get("id"):
+                continue
+            st = m.get("status")
+            val = str(st.get("value") if isinstance(st, dict) else (st or "")).strip().lower()
+            if val == "loaded":
+                loaded.append(str(m["id"]))
+        info["loaded"] = loaded
         ctxs = [m.get("context_length") for m in models if isinstance(m, dict) and m.get("context_length")]
         info["context_length"] = max(ctxs) if ctxs else None
     except Exception:
@@ -293,3 +302,59 @@ def evaluate_request(
         local_inflight=load,
         peer_info=peer_info,
     )
+
+
+def failover_decision(
+    cfg: dict[str, Any],
+    model_name: str,
+    payload: dict[str, Any],
+    *,
+    probe: bool = True,
+) -> Decision | None:
+    """Derivación por salud: el nodo local no tiene el modelo cargado (frío o recargando) y hay
+    un peer que YA lo tiene cargado. No mira la carga local ni el tope de prompt: busca quién
+    puede responder ahora mismo, para no hacer esperar al cliente la carga local ni un 503."""
+    group = group_for_model(cfg, model_name)
+    if group is None:
+        return None
+    peer_info: dict[str, dict[str, Any]] | None = None
+    if probe:
+        probed: dict[str, dict[str, Any]] = {}
+        for peer in group.get("peers") or []:
+            if isinstance(peer, dict) and peer.get("name") and peer.get("url"):
+                probed[str(peer["name"])] = probe_peer(
+                    str(peer["url"]),
+                    timeout_s=float(cfg.get("probe_timeout_s", 1.5) or 1.5),
+                    ttl_s=float(cfg.get("probe_ttl_s", 5.0) or 5.0),
+                )
+        peer_info = probed
+    prompt_tokens = estimate_prompt_tokens(payload)
+    max_tokens = int(payload.get("max_tokens") or 0)
+    needed = prompt_tokens + max_tokens
+    d = Decision(prompt_tokens=prompt_tokens)
+    prefer = [p for p in (group.get("prefer") or []) if isinstance(p, str)]
+    peers = {p.get("name"): p for p in (group.get("peers") or []) if isinstance(p, dict)}
+    order = list(prefer) + [n for n in peers if n not in prefer]
+    for name in order:
+        peer = peers.get(name)
+        if not peer:
+            continue
+        info = (peer_info or {}).get(name) or {}
+        if not info.get("ok"):
+            continue
+        ctx = peer.get("context_length") or info.get("context_length") or 0
+        if ctx and needed > int(ctx):
+            continue
+        models = peer.get("models") or []
+        if models and model_name and model_name not in models:
+            continue
+        if models and info.get("models") and not set(models) & set(info["models"]):
+            continue
+        loaded = info.get("loaded") or []
+        if model_name not in loaded:
+            continue    # peer frío: derivar ahí es cambiar una espera por otra (o peor)
+        d.eligible_peers.append(name)
+        d.peer = name
+        break
+    d.reason = "local_not_loaded" if d.peer else "no_warm_peer"
+    return d
